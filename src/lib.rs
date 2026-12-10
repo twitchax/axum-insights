@@ -1169,6 +1169,9 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// The global default currently has to be set by this library.  If you want to use other subscribers,
     /// then you need to use [`AppInsights::with_subscriber`] to inject that subscriber, and then
     /// allow this call to set the global default.
+    ///
+    /// If the process already has a global subscriber, this returns an error and changes nothing else: the global tracer and
+    /// meter providers, and the panic hook, are only installed once the subscriber is.
     pub fn build_and_set_global_default(self) -> Result<AppInsightsComplete<P, E>, Box<dyn Error + Send + Sync + 'static>>
     where
         C: HttpClient + 'static,
@@ -1179,7 +1182,15 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         let (dispatch, complete) = self.build()?;
 
         if let Some(dispatch) = dispatch {
-            tracing::dispatcher::set_global_default(dispatch)?;
+            // Nothing global changes until the subscriber is in.  `tracing` has no way to ask whether the global default is taken
+            // (`has_been_set` also counts thread-local defaults), so the pipeline is built first, and let go of if it is refused.
+            if let Err(error) = tracing::dispatcher::set_global_default(dispatch) {
+                complete.abandon();
+
+                return Err(error.into());
+            }
+
+            complete.install_global_providers();
 
             if should_catch_panic {
                 install_panic_hook();
@@ -1261,7 +1272,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 }
 
-/// Builds the tracer provider that exports spans to Application Insights, and installs it as the global tracer provider.
+/// Builds the tracer provider that exports spans to Application Insights.
 ///
 /// When logs carry the `tracing` events, spans are exported without their events, so that no event lands twice.
 fn build_tracer_provider<C, R>(exporter: &Exporter<SharedClient<C>>, config: Config, runtime: &R, enable_live_metrics: bool, enable_logs: bool) -> SdkTracerProvider
@@ -1296,11 +1307,7 @@ where
         builder = builder.with_span_processor(LiveMetricsSpanProcessor::new(exporter.clone(), runtime.clone()));
     }
 
-    let tracer_provider = builder.build();
-
-    opentelemetry::global::set_tracer_provider(tracer_provider.clone());
-
-    tracer_provider
+    builder.build()
 }
 
 /// Builds the logger provider that exports `tracing` events to Application Insights as logs.
@@ -1315,20 +1322,16 @@ where
         .build()
 }
 
-/// Builds the meter provider that exports the app's metrics to Application Insights, and installs it as the global meter provider.
+/// Builds the meter provider that exports the app's metrics to Application Insights.
 fn build_meter_provider<C, R>(exporter: &Exporter<SharedClient<C>>, resource: Resource, runtime: &R) -> SdkMeterProvider
 where
     C: HttpClient + 'static,
     R: RuntimeChannel,
 {
-    let meter_provider = SdkMeterProvider::builder()
+    SdkMeterProvider::builder()
         .with_resource(resource)
         .with_reader(PeriodicReader::builder(exporter.clone(), runtime.clone()).build())
-        .build();
-
-    opentelemetry::global::set_meter_provider(meter_provider.clone());
-
-    meter_provider
+        .build()
 }
 
 /// Stacks the span layer, the logs layer, and the level filter on top of the given subscriber.
@@ -1479,6 +1482,21 @@ fn run_with_timeout(operations: Vec<ProviderOperation>, timeout: Duration) -> Re
     }
 }
 
+/// Drops the value on a thread of its own, so that the caller never waits for the drop.
+fn drop_in_background<T: Send + 'static>(value: T) {
+    let (sender, receiver) = std::sync::mpsc::channel::<T>();
+
+    match std::thread::Builder::new().name("axum-insights-drop".to_owned()).spawn(move || drop(receiver.recv())) {
+        Ok(_) => {
+            if let Err(std::sync::mpsc::SendError(value)) = sender.send(value) {
+                std::mem::forget(value);
+            }
+        }
+        // Without a thread to drop it on, leaking it is the only way not to wait.
+        Err(_) => std::mem::forget(value),
+    }
+}
+
 /// Shares one HTTP client between the exporters of every signal.
 ///
 /// The exporter is only `Clone` when its client is, and a caller's client need not be.
@@ -1600,6 +1618,25 @@ impl<P, E> AppInsightsComplete<P, E> {
             SdkLoggerProvider::shutdown_with_timeout,
             SdkMeterProvider::shutdown_with_timeout,
         )
+    }
+
+    /// Installs the tracer and meter providers as the global ones, once this library's subscriber is the global default.
+    fn install_global_providers(&self) {
+        if let Some(provider) = &self.tracer_provider {
+            opentelemetry::global::set_tracer_provider(provider.clone());
+        }
+
+        if let Some(provider) = &self.meter_provider {
+            opentelemetry::global::set_meter_provider(provider.clone());
+        }
+    }
+
+    /// Lets go of the providers of a pipeline that was never installed, without waiting for them to shut down.
+    ///
+    /// Dropping the last reference to a provider shuts it down, and the async-runtime processors then block until their task
+    /// on the runtime answers.  On a current-thread runtime, the caller is that runtime, so the drop would never return.
+    fn abandon(self) {
+        drop_in_background((self.tracer_provider, self.logger_provider, self.meter_provider));
     }
 
     /// Runs one operation on every installed provider, within the shutdown timeout.
@@ -2115,6 +2152,7 @@ mod tests {
         let (dispatch, complete) = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || insights.build()).unwrap();
         let dispatch = dispatch.unwrap();
         let guard = tracing::dispatcher::set_default(&dispatch);
+        complete.install_global_providers();
 
         // Never drop the subscriber.  While another test registers its own subscriber, `tracing-core` briefly holds a strong
         // reference to every live subscriber under its registry lock.  If this test let go of its subscriber then, the drop would
@@ -2625,6 +2663,35 @@ mod tests {
         let result = telemetry.force_flush();
 
         assert_gave_up_at_the_timeout(result, started.elapsed());
+    }
+
+    /// Runs the function on a thread of its own, and tells whether it returned within the limit.
+    fn returns_within(limit: Duration, function: impl FnOnce() + Send + 'static) -> bool {
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            function();
+            let _ = sender.send(());
+        });
+
+        receiver.recv_timeout(limit).is_ok()
+    }
+
+    #[test]
+    fn an_abandoned_pipeline_lets_go_of_its_providers_without_blocking_a_current_thread_runtime() {
+        let returned = returns_within(Duration::from_secs(10), || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+            runtime.block_on(async {
+                let insights = exporting(&CapturingClient::default()).with_logs(true).with_metrics(true).with_live_metrics(true);
+                let (dispatch, complete) = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || insights.build()).unwrap();
+
+                drop(dispatch);
+                complete.abandon();
+            });
+        });
+
+        assert!(returned, "letting go of the providers blocked the runtime");
     }
 
     #[test]
