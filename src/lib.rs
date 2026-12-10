@@ -147,7 +147,7 @@ use std::{
     collections::HashMap,
     error::Error,
     panic::{self, AssertUnwindSafe},
-    sync::{Arc, Once},
+    sync::{mpsc::RecvTimeoutError, Arc, Once},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -682,6 +682,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// The signals flush at the same time, and the call returns once they finish or this time runs out, whichever comes first,
     /// even if Application Insights never answers.  Pick a time that fits inside the time your host gives the process to stop
     /// (often 5 to 10 seconds), less the time the server takes to finish its requests.
+    ///
+    /// [`Duration::MAX`] means no limit, and [`Duration::ZERO`] gives up at once.
     ///
     /// ```
     /// use std::time::Duration;
@@ -1436,9 +1438,10 @@ fn install_panic_hook() {
 ///
 /// Each operation runs on its own thread.  The SDK's async-runtime processors block until their export finishes, whatever
 /// timeout they are given, so only the caller's own deadline keeps an unreachable endpoint from holding it up.  An operation
-/// still running at the deadline is left to finish in the background.
+/// still running at the deadline is left to finish in the background.  A timeout too long to fit on the clock, such as
+/// [`Duration::MAX`], means no limit.
 fn run_with_timeout(operations: Vec<ProviderOperation>, timeout: Duration) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     let (sender, receiver) = std::sync::mpsc::channel();
     let mut outcomes: Vec<(&str, Option<Result<(), String>>)> = Vec::with_capacity(operations.len());
 
@@ -1454,15 +1457,25 @@ fn run_with_timeout(operations: Vec<ProviderOperation>, timeout: Duration) -> Re
     drop(sender);
 
     let mut waiting = outcomes.iter().filter(|(_, outcome)| outcome.is_none()).count();
+    let mut panicked = false;
 
     while waiting > 0 {
-        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let received = match deadline {
+            Some(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+
+        match received {
             Ok((index, result)) => {
                 outcomes[index].1 = Some(result.map_err(|error| error.to_string()));
                 waiting -= 1;
             }
-            // Either the deadline passed, or every remaining thread stopped without a result.
-            Err(_) => break,
+            // Every thread still running stopped without a result, which only a panic does.
+            Err(RecvTimeoutError::Disconnected) => {
+                panicked = true;
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => break,
         }
     }
 
@@ -1471,6 +1484,7 @@ fn run_with_timeout(operations: Vec<ProviderOperation>, timeout: Duration) -> Re
         .filter_map(|(signal, outcome)| match outcome {
             Some(Ok(())) => None,
             Some(Err(error)) => Some(format!("{signal}: {error}")),
+            None if panicked => Some(format!("{signal}: panicked before it finished")),
             None => Some(format!("{signal}: did not finish within {timeout:?}")),
         })
         .collect();
@@ -1930,6 +1944,8 @@ mod tests {
         }
     }
 
+    /// Reports what the subscriber sees.  It ignores a closed channel, because once `test_integration` ends, this layer stays on the
+    /// global subscriber, and any thread without a default of its own, such as a shutdown thread, still reaches it.
     struct TestSubscriberLayer {
         sender: Sender<String>,
     }
@@ -1939,19 +1955,19 @@ mod tests {
         S: Subscriber,
     {
         fn on_new_span(&self, attrs: &span::Attributes<'_>, _id: &span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            self.sender.send(format!("new|{}", attrs.metadata().name())).unwrap();
+            let _ = self.sender.send(format!("new|{}", attrs.metadata().name()));
         }
 
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            self.sender.send(format!("event|{}", event.metadata().name())).unwrap();
+            let _ = self.sender.send(format!("event|{}", event.metadata().name()));
         }
 
         fn on_record(&self, _id: &span::Id, values: &span::Record<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            self.sender.send(format!("record|{:?}", values)).unwrap();
+            let _ = self.sender.send(format!("record|{:?}", values));
         }
 
         fn on_close(&self, _id: span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            self.sender.send("close".to_string()).unwrap();
+            let _ = self.sender.send("close".to_string());
         }
     }
 
@@ -2632,37 +2648,102 @@ mod tests {
         (guard, telemetry)
     }
 
-    /// Asserts that the call gave up at the timeout, and named every signal it gave up on.
-    fn assert_gave_up_at_the_timeout(result: Result<(), Box<dyn Error + Send + Sync>>, elapsed: Duration) {
-        assert!(elapsed >= Duration::from_millis(500), "returned before the timeout, after {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1000), "blocked past the timeout, for {elapsed:?}");
+    /// Asserts that the call gave up at the timeout, well before the 30 seconds an export may take, and named every signal it gave up on.
+    fn assert_gave_up_at_the_timeout(result: Result<(), Box<dyn Error + Send + Sync>>, elapsed: Duration, timeout: Duration) {
+        assert!(elapsed >= timeout, "returned before the timeout, after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "blocked past the timeout, for {elapsed:?}");
 
         let error = result.unwrap_err().to_string();
         for signal in ["traces", "logs", "metrics"] {
-            assert!(error.contains(&format!("{signal}: did not finish within 500ms")), "{error}");
+            assert!(error.contains(&format!("{signal}: did not finish within {timeout:?}")), "{error}");
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_gives_up_at_its_timeout_when_ingestion_never_answers() {
         let _global_meter_provider = lock_global_meter_provider();
-        let (_guard, telemetry) = waiting_on_a_silent_endpoint(Duration::from_millis(500));
+        let timeout = Duration::from_millis(500);
+        let (_guard, telemetry) = waiting_on_a_silent_endpoint(timeout);
 
         let started = Instant::now();
         let result = telemetry.shutdown();
 
-        assert_gave_up_at_the_timeout(result, started.elapsed());
+        assert_gave_up_at_the_timeout(result, started.elapsed(), timeout);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn force_flush_gives_up_at_its_timeout_when_ingestion_never_answers() {
         let _global_meter_provider = lock_global_meter_provider();
-        let (_guard, telemetry) = waiting_on_a_silent_endpoint(Duration::from_millis(500));
+        let timeout = Duration::from_millis(500);
+        let (_guard, telemetry) = waiting_on_a_silent_endpoint(timeout);
 
         let started = Instant::now();
         let result = telemetry.force_flush();
 
-        assert_gave_up_at_the_timeout(result, started.elapsed());
+        assert_gave_up_at_the_timeout(result, started.elapsed(), timeout);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zero_shutdown_timeout_gives_up_at_once() {
+        let _global_meter_provider = lock_global_meter_provider();
+        let (_guard, telemetry) = waiting_on_a_silent_endpoint(Duration::ZERO);
+
+        let started = Instant::now();
+        let result = telemetry.shutdown();
+
+        assert_gave_up_at_the_timeout(result, started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_timeout_of_duration_max_waits_for_every_signal() {
+        let _global_meter_provider = lock_global_meter_provider();
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_metrics(true).with_shutdown_timeout(Duration::MAX));
+
+        tracing::info_span!("job").in_scope(|| tracing::info!("working"));
+        opentelemetry::global::meter("tests").u64_counter("jobs").build().add(1, &[]);
+        telemetry.shutdown().unwrap();
+
+        assert_eq!(client.items("RemoteDependency").len(), 1);
+        assert_eq!(messages_saying(&client, "working").len(), 1);
+        assert_eq!(client.items("Metric").len(), 1);
+    }
+
+    /// An operation that takes no time.
+    fn finishing(signal: &'static str) -> ProviderOperation {
+        (signal, Box::new(|_| Ok(())))
+    }
+
+    #[test]
+    fn with_no_time_limit_every_operation_is_waited_for() {
+        assert!(run_with_timeout(vec![finishing("traces"), finishing("logs")], Duration::MAX).is_ok());
+    }
+
+    #[test]
+    fn a_zero_timeout_names_the_operations_still_running() {
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        let stuck: ProviderOperation = (
+            "metrics",
+            Box::new(move |_| {
+                let _ = released.recv();
+                Ok(())
+            }),
+        );
+
+        let error = run_with_timeout(vec![stuck], Duration::ZERO).unwrap_err().to_string();
+
+        assert_eq!(error, "metrics: did not finish within 0ns");
+    }
+
+    #[test]
+    fn a_panicked_operation_is_reported_as_a_panic_without_waiting_for_the_timeout() {
+        let panicking: ProviderOperation = ("logs", Box::new(|_| panic!("the logger provider broke")));
+
+        let started = Instant::now();
+        let error = run_with_timeout(vec![finishing("traces"), panicking], Duration::from_secs(60)).unwrap_err().to_string();
+
+        assert_eq!(error, "logs: panicked before it finished");
+        assert!(started.elapsed() < Duration::from_secs(30), "waited for the timeout");
     }
 
     /// Runs the function on a thread of its own, and tells whether it returned within the limit.
