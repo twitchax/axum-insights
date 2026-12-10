@@ -185,7 +185,7 @@ That leaves out the app's own spans and events from those crates too, such as it
 
 ### Defaults
 
-The new options keep the 0.6 behavior until you turn them on.
+The new options keep the 0.6 behavior until you turn them on.  The upgrade itself changes a few other things, listed under [Upgrading from 0.6](#upgrading-from-06).
 
 * **Logs are off.**  Turning them on sends every event at or above the minimum level, which is more to ingest and pay for, and it moves in-span events from the span to the logs.
 * **Metrics are off.**  Turning them on installs a global meter provider, which is a process-wide side effect a library shouldn't take on unasked.
@@ -260,6 +260,40 @@ Nothing else this library records carries the query string: the route (`http.rou
 * the arguments of a handler you `#[instrument]`, which are recorded on its span (use `#[instrument(skip_all)]`, or `skip(...)`, to leave them out),
 * the fields of your own `tracing` events and spans, and
 * the message of a caught panic, and the error body of a failed response.
+
+## TLS
+
+The default `reqwest-client` feature sends telemetry with reqwest 0.13 and its default TLS: rustls, with the aws-lc-rs crypto provider and the platform's certificate
+verifier.  Building aws-lc-rs needs a C compiler, and on some targets CMake.
+
+To pick the TLS backend yourself, turn off the default features, turn on `reqwest-client-no-tls`, and turn on a backend in your own reqwest 0.13 dependency, which Cargo
+shares with this crate:
+
+```toml
+[dependencies]
+axum-insights = { version = "0.7", default-features = false, features = ["reqwest-client-no-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+```
+
+With reqwest's `rustls-no-provider` feature instead, install a rustls crypto provider, such as `rustls::crypto::ring::default_provider().install_default()`, before
+`AppInsights::default()` builds the client.  ring needs a C compiler too, but no CMake.  Without a TLS backend, nothing is sent, since the exporter only sends over HTTPS.
+
+## Upgrading from 0.6
+
+The new options are off by default, but the upgrade itself changes a few things.
+
+* **Source location properties.**  Requests, dependencies, and the events on them name their source location `code.file.path`, `code.line.number`, and `code.module.name`,
+  where 0.6 sent `code.filepath`, `code.lineno`, and `code.namespace`.  tracing-opentelemetry renamed them, and they can't be kept.  Saved queries, workbooks, and alerts
+  that use the old names need the new ones.  With logs on, logs carry the old names.
+* **Span status.**  A span of your own sets its status message with `otel.status_description`.  `otel.status_message` is no longer read, and lands as a plain property.
+* **Context.**  `opentelemetry::Context::current()` follows the entered `tracing` span, which matters if you propagate context by hand.
+* **Exporter.**  Failed uploads are retried, and live metrics reports the process's CPU and memory, not the machine's.
+* **TLS.**  The default client uses rustls with aws-lc-rs, where 0.6, through reqwest 0.12, used native-tls, which is OpenSSL on Linux.  See [TLS](#tls).
+* **Rust.**  Rust 1.95 or later is required.
+* **A refused build.**  When the process already has a global subscriber, `build_and_set_global_default` returns the error and changes nothing else, where 0.6 had
+  already replaced the global tracer provider.
+* **Client address.**  Only an IP address is recorded as the client address.  A header whose first entry is empty or isn't an IP address records `unknown`, where 0.6
+  recorded the entry as it was.
 
 ## Acknowledgements
 

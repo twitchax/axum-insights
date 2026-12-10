@@ -192,7 +192,7 @@ use tracing_subscriber::{
 pub mod exports {
     pub use opentelemetry;
     pub use opentelemetry_application_insights;
-    #[cfg(feature = "reqwest-client")]
+    #[cfg(feature = "reqwest-client-no-tls")]
     pub use reqwest;
     pub use serde;
     pub use tracing;
@@ -352,7 +352,7 @@ pub struct AppInsightsComplete<P, E> {
 /// The main telemetry struct.
 ///
 /// Refer to the top-level documentation for usage information.
-#[cfg(feature = "reqwest-client")]
+#[cfg(feature = "reqwest-client-no-tls")]
 pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P = (), E = ()> {
     connection_string: Option<String>,
     config: Config,
@@ -376,7 +376,7 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     _phantom2: std::marker::PhantomData<E>,
 }
 
-#[cfg(feature = "reqwest-client")]
+#[cfg(feature = "reqwest-client-no-tls")]
 impl Default for AppInsights<Base> {
     fn default() -> Self {
         Self {
@@ -407,7 +407,7 @@ impl Default for AppInsights<Base> {
 /// The main telemetry struct.
 ///
 /// Refer to the top-level documentation for usage information.
-#[cfg(not(feature = "reqwest-client"))]
+#[cfg(not(feature = "reqwest-client-no-tls"))]
 pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = (), E = ()> {
     connection_string: Option<String>,
     config: Config,
@@ -431,7 +431,7 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     _phantom2: std::marker::PhantomData<E>,
 }
 
-#[cfg(not(feature = "reqwest-client"))]
+#[cfg(not(feature = "reqwest-client-no-tls"))]
 impl Default for AppInsights<Base> {
     fn default() -> Self {
         Self {
@@ -1384,9 +1384,11 @@ fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provid
 where
     T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 {
+    // 0.6 recorded no `target` property on spans, and the tracing-opentelemetry upgrade would add one to every span.
     let spans = tracer.map(|tracer| {
         tracing_opentelemetry::layer()
             .with_tracer(tracer)
+            .with_target(false)
             .with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target())))
     });
     let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target()))));
@@ -1997,15 +1999,15 @@ fn client_address(header: &HeaderName, value: &str) -> Option<IpAddr> {
 
 // Non-reqwest noop-client.
 
-/// A no-op client for use when the `reqwest-client` feature is not enabled.
+/// A no-op client for use when neither the `reqwest-client` feature nor the `reqwest-client-no-tls` feature is enabled.
 ///
 /// Usually, this means that the user should have their own client, and they should use the
 /// [`AppInsights::with_client`] method to inject it.
-#[cfg(not(feature = "reqwest-client"))]
+#[cfg(not(feature = "reqwest-client-no-tls"))]
 #[derive(Debug)]
 pub struct NoopClient;
 
-#[cfg(not(feature = "reqwest-client"))]
+#[cfg(not(feature = "reqwest-client-no-tls"))]
 #[async_trait::async_trait]
 impl HttpClient for NoopClient {
     async fn send_bytes(&self, _request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Sync + Send>> {
@@ -2333,6 +2335,24 @@ mod tests {
         assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
         telemetry.shutdown().await.unwrap();
         assert_eq!(client.items("Request").len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_records_its_code_location_but_not_its_target() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+        let mut app: Router<()> = Router::new().route("/page", get(|| async { "page" })).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+
+        let properties = &requests[0]["data"]["baseData"]["properties"];
+        assert!(properties.get("target").is_none(), "{properties}");
+        assert_eq!(properties["code.module.name"], "axum_insights");
+        assert_eq!(properties["code.file.path"], "src/lib.rs");
     }
 
     /// The captured messages whose text is `message`.

@@ -2,6 +2,7 @@
 name = "axum-insights"
 version = "0.6.2"
 edition = "2021"
+rust-version = "1.95"
 authors = ["Aaron Roney <twitchax@gmail.com>"]
 license = "MIT"
 description = "An Azure Application Insights exporter for axum via tracing."
@@ -13,7 +14,10 @@ categories = ["web-programming"]
 
 [features]
 default = ["reqwest-client"]
-reqwest-client = ["dep:reqwest", "opentelemetry-http/reqwest"]
+# The default HTTP client: reqwest with its default TLS, rustls with the aws-lc-rs crypto provider and the platform's certificate verifier.
+reqwest-client = ["reqwest-client-no-tls", "reqwest/default-tls"]
+# reqwest with no TLS backend of its own, for an app that picks one through its own reqwest 0.13 dependency.
+reqwest-client-no-tls = ["dep:reqwest", "opentelemetry-http/reqwest"]
 
 [dependencies]
 async-trait = { version = "0.1" }
@@ -38,7 +42,7 @@ hyper = { version = "1.6", default-features = false }
 tower = { version = "0.5", default-features = false }
 serde = { version = "1" }
 serde_json = { version = "1" }
-reqwest = { version = "0.13", features = ["blocking"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "system-proxy"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync"] }
