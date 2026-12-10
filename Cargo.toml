@@ -27,7 +27,7 @@ opentelemetry_sdk = { version = "0.33", features = [
 ] }
 opentelemetry-application-insights = { version = "0.46", features = ["live-metrics"] }
 opentelemetry-http = { version = "0.33" }
-opentelemetry-appender-tracing = { version = "0.33" }
+opentelemetry-appender-tracing = { version = "0.33", features = ["experimental_metadata_attributes"] }
 tracing-opentelemetry = { version = "0.34" }
 tracing-subscriber = { version = "0.3" }
 futures = { version = "0.3", default-features = false, features = ["executor"] }

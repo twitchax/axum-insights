@@ -163,12 +163,20 @@ Each signal goes to the same Application Insights resource, through the same exp
 ### Logs
 
 With logs off, a `tracing` event only reaches Application Insights as part of the span it happened in, so an event outside any span, such as one at startup or in a background task, is never sent.
-With `with_logs(true)`, every event is also sent as a log, through [`opentelemetry-appender-tracing`](https://crates.io/crates/opentelemetry-appender-tracing).
+With `with_logs(true)`, every event is sent as a log instead, through [`opentelemetry-appender-tracing`](https://crates.io/crates/opentelemetry-appender-tracing).
 An event inside a request carries the request's operation id, so it shows up with the request in the transaction view.
 
-With logs on, spans are exported without their events, so each event lands exactly once.  The events still reach their spans on the way: an error event still marks its span as failed,
-and live metrics still counts exceptions.  The one visible difference is an event named `ai.custom`, which the exporter turns into a custom event when it rides on a span,
-and into a log message when it is a log.
+With logs on, spans are exported without their `tracing` events, so each event lands exactly once.  The events still reach their spans on the way: an error event still marks its
+span as failed, and live metrics still counts exceptions.  Turning logs on also changes these:
+
+* Events added through the OpenTelemetry API, such as `OpenTelemetrySpanExt::add_event` or `record_error` on the span's context, are no logs, so they stay on their span, and are
+  exported with it, as before.
+* An event named `ai.custom` becomes a log message, where on a span the exporter turned it into a custom event.
+* An event with an error field recorded as `&dyn Error` becomes an exception, where on a span it became a message with an `exception.message` property.
+* A log carries its source location as `code.filepath`, `code.filename`, `code.lineno`, and `code.namespace`, where a span event carries `code.file.path`, `code.line.number`, and
+  `code.module.name`.
+* Logs ignore the sampler set with `with_trace_config`: every event at or above the minimum level is sent, and none carries a sample rate.
+* An event with an explicit `parent:` belongs to the span that is current when it happens, not to the parent it names.
 
 Events from the export pipeline itself are left out of the logs, so sending telemetry never makes more of it.  Those are the events, and the `log` records a `tracing-log` bridge
 turns into events, from the `opentelemetry*` crates and the crates that send for them: `reqwest`, `hyper`, `hyper_util`, `hyper_rustls`, `h2`, `tokio_util`, `want`, `rustls`,

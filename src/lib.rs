@@ -168,7 +168,7 @@ use opentelemetry_sdk::{
     logs::{log_processor_with_async_runtime::BatchLogProcessor, SdkLoggerProvider},
     metrics::{periodic_reader_with_async_runtime::PeriodicReader, SdkMeterProvider},
     runtime::{RuntimeChannel, Tokio},
-    trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider, SpanData, SpanEvents, SpanProcessor},
+    trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider, SpanData, SpanProcessor},
     Resource,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -656,10 +656,22 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
     /// Sets whether or not `tracing` events are exported as Application Insights logs ("trace" items).  The default is false.
     ///
-    /// With logs on, every event is exported once, as a log, whether or not it happens inside a span: events outside any
-    /// span, such as startup or a background job, reach Application Insights too.  An event inside a request carries that
-    /// request's operation id.  Spans are then exported without their events, so nothing lands twice.  An event that has an
-    /// `exception.type` or `exception.message` field is exported as an exception.
+    /// With logs on, every `tracing` event is exported once, as a log, whether or not it happens inside a span: events outside
+    /// any span, such as startup or a background job, reach Application Insights too.  An event inside a request carries that
+    /// request's operation id.  An event that has an `exception.type` or `exception.message` field is exported as an exception.
+    ///
+    /// Spans are then exported without their `tracing` events, so nothing lands twice.  Turning logs on also changes these:
+    ///
+    /// * Events added through the OpenTelemetry API, such as `OpenTelemetrySpanExt::add_event` or `record_error` on the span's
+    ///   context, are no logs, so they stay on their span, and are exported with it, as before.
+    /// * An event named `ai.custom` becomes a log message, where on a span it became a custom event.
+    /// * An event with an error field recorded as `&dyn Error` becomes an exception, where on a span it became a message with an
+    ///   `exception.message` property.
+    /// * A log carries its source location as `code.filepath`, `code.filename`, `code.lineno`, and `code.namespace`, where a span
+    ///   event carries `code.file.path`, `code.line.number`, and `code.module.name`.
+    /// * Logs ignore the sampler set with [`AppInsights::with_trace_config`]: every event at or above the minimum level is sent,
+    ///   and none carries a sample rate.
+    /// * An event with an explicit `parent:` belongs to the span that is current when it happens, not to the parent it names.
     ///
     /// With logs off, as before, an event inside a span is exported with that span, and an event outside any span is dropped.
     ///
@@ -1400,12 +1412,19 @@ fn is_from_export_pipeline(target: &str) -> bool {
     krate.starts_with("opentelemetry") || EXPORT_PIPELINE_CRATES.contains(&krate)
 }
 
-/// Exports each span without its events.
+/// Exports each span without the events that came from `tracing`.
 ///
 /// With logs on, every `tracing` event is already exported as a log, so exporting it again as a span event would duplicate it.
-/// The events stay on the span until it ends, where they still mark the span as failed and feed live metrics.
+/// The events stay on the span until it ends, where they still mark the span as failed and feed live metrics.  Events added
+/// through the OpenTelemetry API, such as `OpenTelemetrySpanExt::add_event` or `record_error`, are no logs, so they stay.
 #[derive(Debug)]
 struct WithoutSpanEvents<T>(T);
+
+/// Whether a span event is a `tracing` event, which `tracing-opentelemetry` records with a `level` and a `target` attribute
+/// ahead of the event's own fields.
+fn came_from_tracing(event: &opentelemetry::trace::Event) -> bool {
+    matches!(event.attributes.as_slice(), [level, target, ..] if level.key.as_str() == "level" && target.key.as_str() == "target")
+}
 
 impl<T: SpanProcessor> SpanProcessor for WithoutSpanEvents<T> {
     fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &opentelemetry::Context) {
@@ -1413,7 +1432,7 @@ impl<T: SpanProcessor> SpanProcessor for WithoutSpanEvents<T> {
     }
 
     fn on_end(&self, mut span: SpanData) {
-        span.events = SpanEvents::default();
+        span.events.events.retain(|event| !came_from_tracing(event));
         self.0.on_end(span);
     }
 
@@ -2354,6 +2373,126 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn without_logs_an_in_span_event_is_exported_once_with_its_span() {
         assert_in_span_event_is_exported_once(false).await;
+    }
+
+    /// A handler that adds events to its span through the OpenTelemetry API, rather than through `tracing`.
+    async fn otel_api_handler() -> &'static str {
+        use opentelemetry::trace::TraceContextExt;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+        let span = Span::current();
+        span.add_event("cache refreshed", vec![KeyValue::new("entries", 3)]);
+        span.add_event(
+            "exception",
+            vec![KeyValue::new("exception.type", "CacheError"), KeyValue::new("exception.message", "the cache is down")],
+        );
+        span.context().span().record_error(&std::io::Error::other("the disk is full"));
+        tracing::info!("loading the page");
+
+        "page"
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_span_events_from_the_opentelemetry_api_are_still_exported() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true));
+        let mut app: Router<()> = Router::new().route("/page", get(otel_api_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        let operation_id = &requests[0]["tags"]["ai.operation.id"];
+
+        let refreshed = messages_saying(&client, "cache refreshed");
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(&refreshed[0]["tags"]["ai.operation.id"], operation_id);
+
+        let exceptions = exceptions_of_type(&client, "CacheError");
+        assert_eq!(exceptions.len(), 1);
+        assert_eq!(exceptions[0]["data"]["baseData"]["exceptions"][0]["message"], "the cache is down");
+
+        let recorded: Vec<_> = client
+            .items("Exception")
+            .into_iter()
+            .filter(|item| item["data"]["baseData"]["exceptions"][0]["message"] == "the disk is full")
+            .collect();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(&recorded[0]["tags"]["ai.operation.id"], operation_id);
+
+        // The `tracing` event is still exported once, as a log.
+        assert_eq!(messages_saying(&client, "loading the page").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_an_in_span_log_carries_its_code_location() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true));
+        let mut app: Router<()> = Router::new().route("/page", get(logging_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let messages = messages_saying(&client, "loading the page");
+        assert_eq!(messages.len(), 1);
+
+        let properties = &messages[0]["data"]["baseData"]["properties"];
+        assert_eq!(properties["code.namespace"], "axum_insights::tests");
+        assert_eq!(properties["code.filepath"], "src/lib.rs");
+        assert_eq!(properties["code.filename"], "lib.rs");
+        assert!(properties["code.lineno"].as_str().is_some_and(|line| line.parse::<u32>().is_ok()), "{properties}");
+    }
+
+    /// An HTTP client that answers like a Live Metrics view someone has open, and reports the exception rate of each live metrics post.
+    #[derive(Clone, Debug)]
+    struct LiveMetricsClient {
+        exception_rates: Sender<f64>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for LiveMetricsClient {
+        async fn send_bytes(&self, request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Send + Sync>> {
+            if request.uri().path().ends_with("QuickPulseService.svc/post") {
+                let mut json = Vec::new();
+                std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(request.body().as_ref()), &mut json)?;
+
+                let posts: Vec<serde_json::Value> = serde_json::from_slice(&json)?;
+                let rates = posts.iter().flat_map(|post| post["Metrics"].as_array().cloned().unwrap_or_default());
+
+                for metric in rates.filter(|metric| metric["Name"] == "\\ApplicationInsights\\Exceptions/Sec") {
+                    let _ = self.exception_rates.send(metric["Value"].as_f64().unwrap_or_default());
+                }
+            }
+
+            Ok(Response::builder().header("x-ms-qps-subscribed", "true").body(axum::body::Bytes::new())?)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_live_metrics_still_counts_exceptions() {
+        let (sender, exception_rates) = std::sync::mpsc::channel();
+        let insights = AppInsights::default()
+            .with_connection_string(CONNECTION_STRING.to_owned())
+            .with_service_config("namespace", "name", "servername")
+            .with_client(LiveMetricsClient { exception_rates: sender })
+            .with_live_metrics(true)
+            .with_logs(true)
+            .with_catch_panic(true);
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/boom", get(panicking_handler)).layer(telemetry.layer());
+
+        // Live metrics only counts once someone opens the view, which it learns from a ping, sent every 5 seconds.  It then posts every
+        // second, so the first post means it is counting.
+        exception_rates.recv_timeout(Duration::from_secs(30)).expect("live metrics never posted");
+
+        assert_eq!(get_status(&mut app, "/boom").await, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let counted = std::iter::from_fn(|| exception_rates.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()).any(|rate| rate > 0.0);
+
+        assert!(counted, "live metrics never counted the exceptions");
+        telemetry.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
