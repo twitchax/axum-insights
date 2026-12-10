@@ -10,8 +10,10 @@
 //! ```
 //! use serde::{Serialize, Deserialize};
 //! use axum::Router;
+//! use axum::http::HeaderName;
 //! use axum_insights::AppInsights;
 //! use axum_insights::AppInsightsError;
+//! use axum_insights::url_mapper;
 //! use tracing_subscriber::filter::LevelFilter;
 //! use std::collections::HashMap;
 //! use tracing::Instrument;
@@ -33,17 +35,21 @@
 //!     }
 //! }
 //!
-//! // Set up the exporter, and get the `tower::Service` layer.
+//! // Set up the exporter.
 //!
-//! let telemetry_layer = AppInsights::default()
+//! let telemetry = AppInsights::default()
 //!     // Accepts an optional connection string.  If None, then no telemetry is sent.
 //!     .with_connection_string(None)
-//!     // Sets the service namespace and name.  Default is empty.
+//!     // Sets the service namespace, name, and instance.  Default is empty.
 //!     .with_service_config("namespace", "name", "servername")
 //!     // Sets the HTTP client to use for sending telemetry.  Default is reqwest async client.
 //!     .with_client(reqwest::Client::new())
 //!     // Sets whether or not live metrics are collected.  Default is false.
 //!     .with_live_metrics(true)
+//!     // Sets whether or not `tracing` events are exported as logs, in or out of a span.  Default is false.
+//!     .with_logs(true)
+//!     // Sets whether or not to install a global meter provider for `opentelemetry::global::meter`.  Default is false.
+//!     .with_metrics(true)
 //!     // Sets the sample rate for telemetry.  Default is 1.0.
 //!     .with_sample_rate(1.0)
 //!     // Sets the minimum level for telemetry.  Default is INFO.
@@ -70,18 +76,30 @@
 //!     .with_success_filter(|status| {
 //!         status.is_success() || status.is_redirection() || status.is_informational() || status == http::StatusCode::NOT_FOUND
 //!     })
+//!     // Sets what each request records as its URL.  Default is the full URI, query string included.
+//!     .with_url_mapper(url_mapper::route_template)
+//!     // Sets the header the client address is read from, or None for no client address.  Default is `x-forwarded-for`.
+//!     .with_client_address_header(HeaderName::from_static("cf-connecting-ip"))
 //!     // Sets the common error type for the application, and will automatically extract information from handlers that return that error.
 //!     .with_error_type::<WebError>()
 //!     .build_and_set_global_default()
-//!     .unwrap()
-//!     .layer();
+//!     .unwrap();
 //!
 //! // Add the layer to your app.
 //!
 //! // You likely will not need to specify `Router<()>` in your implementation.  This is just for the example.
 //! let app: Router<()> = Router::new()
 //!     // ...
-//!     .layer(telemetry_layer);
+//!     .layer(telemetry.layer());
+//!
+//! // Record your own metrics through the global meter provider.
+//!
+//! let invites_sent = opentelemetry::global::meter("app").u64_counter("invites_sent").build();
+//! invites_sent.add(1, &[]);
+//!
+//! // Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch.
+//!
+//! telemetry.shutdown().unwrap();
 //!
 //! // Then, in a handler, you would use the `tracing` macros to emit telemetry.
 //!
@@ -527,7 +545,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
 impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets the HTTP client to use for sending telemetry.  The default is reqwest async client.
     ///
-    /// Any type that implements [`HttpClient`](opentelemetry_application_insights::HttpClient) works.  It should be an
+    /// Any type that implements [`HttpClient`] works.  It should be an
     /// async client that runs on the runtime given to [`AppInsights::with_runtime`], since the exporters send from that runtime.
     ///
     /// ```

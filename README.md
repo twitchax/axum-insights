@@ -23,8 +23,10 @@ The following example is a "complete" example, which means that it includes all 
 ```rust
 use serde::{Serialize, Deserialize};
 use axum::Router;
+use axum::http::HeaderName;
 use axum_insights::AppInsights;
 use axum_insights::AppInsightsError;
+use axum_insights::url_mapper;
 use tracing_subscriber::filter::LevelFilter;
 use std::collections::HashMap;
 use tracing::Instrument;
@@ -46,17 +48,21 @@ impl AppInsightsError for WebError {
     }
 }
 
-// Set up the exporter, and get the `tower::Service` layer.
+// Set up the exporter.
 
-let telemetry_layer = AppInsights::default()
+let telemetry = AppInsights::default()
     // Accepts an optional connection string.  If None, then no telemetry is sent.
     .with_connection_string(None)
-    // Sets the service namespace and name.  Default is empty.
-    .with_service_config("namespace", "name")
+    // Sets the service namespace, name, and instance.  Default is empty.
+    .with_service_config("namespace", "name", "servername")
     // Sets the HTTP client to use for sending telemetry.  Default is reqwest async client.
     .with_client(reqwest::Client::new())
     // Sets whether or not live metrics are collected.  Default is false.
     .with_live_metrics(true)
+    // Sets whether or not `tracing` events are exported as logs, in or out of a span.  Default is false.
+    .with_logs(true)
+    // Sets whether or not to install a global meter provider for `opentelemetry::global::meter`.  Default is false.
+    .with_metrics(true)
     // Sets the sample rate for telemetry.  Default is 1.0.
     .with_sample_rate(1.0)
     // Sets the minimum level for telemetry.  Default is INFO.
@@ -83,18 +89,30 @@ let telemetry_layer = AppInsights::default()
     .with_success_filter(|status| {
         status.is_success() || status.is_redirection() || status.is_informational() || status == http::StatusCode::NOT_FOUND
     })
+    // Sets what each request records as its URL.  Default is the full URI, query string included.
+    .with_url_mapper(url_mapper::route_template)
+    // Sets the header the client address is read from, or None for no client address.  Default is `x-forwarded-for`.
+    .with_client_address_header(HeaderName::from_static("cf-connecting-ip"))
     // Sets the common error type for the application, and will automatically extract information from handlers that return that error.
     .with_error_type::<WebError>()
     .build_and_set_global_default()
-    .unwrap()
-    .layer();
+    .unwrap();
 
 // Add the layer to your app.
 
 // You likely will not need to specify `Router<()>` in your implementation.  This is just for the example.
 let app: Router<()> = Router::new()
     // ...
-    .layer(telemetry_layer);
+    .layer(telemetry.layer());
+
+// Record your own metrics through the global meter provider.
+
+let invites_sent = opentelemetry::global::meter("app").u64_counter("invites_sent").build();
+invites_sent.add(1, &[]);
+
+// Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch.
+
+telemetry.shutdown().unwrap();
 
 // Then, in a handler, you would use the `tracing` macros to emit telemetry.
 
@@ -129,6 +147,92 @@ async fn db_query() {
 }
 ```
 
+## Signals
+
+Each signal goes to the same Application Insights resource, through the same exporter.
+
+| Signal | Turned on by | What it carries | Where it lands |
+|---|---|---|---|
+| Traces | a connection string | A request for each HTTP request, and a dependency for every other span.  With logs off, also each `tracing` event inside a span. | `requests` and `dependencies`, and with logs off, `traces` and `exceptions` |
+| Logs | `with_logs(true)` | Each `tracing` event at or above the minimum level, in or out of a span.  An event with an `exception.type` or `exception.message` field becomes an exception. | `traces` and `exceptions` |
+| Metrics | `with_metrics(true)` | The metrics the app records through `opentelemetry::global::meter`, sent once a minute (or every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds). | `customMetrics` |
+| Live metrics | `with_live_metrics(true)` | Request, dependency, and exception rates, and the process's CPU and memory, while someone has the Live Metrics view open. | Live Metrics only, nothing is stored |
+
+### Logs
+
+With logs off, a `tracing` event only reaches Application Insights as part of the span it happened in, so an event outside any span, such as one at startup or in a background task, is never sent.
+With `with_logs(true)`, every event is also sent as a log, through [`opentelemetry-appender-tracing`](https://crates.io/crates/opentelemetry-appender-tracing).
+An event inside a request carries the request's operation id, so it shows up with the request in the transaction view.
+
+With logs on, spans are exported without their events, so each event lands exactly once.  The events still reach their spans on the way: an error event still marks its span as failed,
+and live metrics still counts exceptions.  The one visible difference is an event named `ai.custom`, which the exporter turns into a custom event when it rides on a span,
+and into a log message when it is a log.
+
+Events from the export pipeline itself (the `opentelemetry*`, `hyper`, `hyper_util`, `h2`, and `reqwest` targets) are left out of the logs, so sending telemetry never makes more of it.
+That leaves out the app's own `hyper` and `reqwest` events too.  Other layers on your subscriber still get them.
+
+### Defaults
+
+The new options keep the 0.6 behavior until you turn them on.
+
+* **Logs are off.**  Turning them on sends every event at or above the minimum level, which is more to ingest and pay for, and it moves in-span events from the span to the logs.
+* **Metrics are off.**  Turning them on installs a global meter provider, which is a process-wide side effect a library shouldn't take on unasked.
+* **The URL is the full URI.**  Only the app knows which of its URLs carry something private, so it picks the mapper.
+* **The client address comes from `x-forwarded-for`.**  The right header depends on what sits in front of the app.
+
+## Shutdown
+
+`build_and_set_global_default` returns an `AppInsightsComplete`.  Keep it until the app exits, and call `shutdown` on it once the server returns.
+It sends what is still waiting in a batch (spans wait up to 5 seconds, logs 1 second, and metrics a minute), then shuts down every provider this library installed.
+Without it, whatever is still waiting when the process exits is lost.  `force_flush` sends what is waiting, and keeps exporting afterwards.
+
+Both block the calling thread while the exporters run on the async runtime.  Call them from `main` after the server returns, as below, or from `tokio::task::spawn_blocking`.
+Calling them from a task on a current-thread runtime deadlocks, because the exporters cannot run while that one thread is blocked.
+If Application Insights cannot be reached, each signal waits up to its 30 second export timeout.
+
+```rust
+use axum::{routing::get, Router};
+use axum_insights::AppInsights;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let telemetry = AppInsights::default()
+        .with_connection_string(std::env::var("APPLICATIONINSIGHTS_CONNECTION_STRING").ok())
+        .with_service_config("namespace", "name", "servername")
+        .build_and_set_global_default()?;
+
+    let app = Router::new().route("/", get(|| async { "Hello." })).layer(telemetry.layer());
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+
+    // The server has stopped taking requests: send what is still waiting in a batch, and shut down.
+    telemetry.shutdown()
+}
+```
+
+## Privacy
+
+By default, each request records its full URI, query string included, as `url.full`, and its client IP, from `x-forwarded-for`, as `client.address`.
+Application Insights shows them as the request's URL and client IP.
+
+* `with_url_mapper(url_mapper::route_template)` records the matched route instead, such as `/invite/{token}`, so neither path parameters nor the query string leave the app.
+  A request that matched no route records its path without the query string.
+* `with_url_mapper(url_mapper::path)` records the path without the query string.
+* `with_url_mapper(|parts| ...)` records whatever your function returns.
+* `with_client_address_header(None)` records no client IP.  `with_client_address_header(HeaderName::from_static("cf-connecting-ip"))` reads it from a header your proxy sets instead.
+
+Nothing else this library records carries the query string: the route (`http.route`) and the operation name hold the route template.  A few things can still carry private data, so check them too:
+
+* the fields your `with_field_mapper` function returns,
+* the arguments of a handler you `#[instrument]`, which are recorded on its span (use `#[instrument(skip_all)]`, or `skip(...)`, to leave them out),
+* the fields of your own `tracing` events and spans, and
+* the message of a caught panic, and the error body of a failed response.
+
 ## Acknowledgements
 
 This library depends on individual efforts of other maintainers such as:
@@ -138,5 +242,5 @@ This library depends on individual efforts of other maintainers such as:
 ## Test
 
 ```bash
-cargo test --features web
+cargo test
 ```
