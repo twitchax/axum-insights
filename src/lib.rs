@@ -1630,7 +1630,13 @@ mod tests {
 
         // Building the providers emits a few events of its own.  Keep them off the global subscriber that `test_integration` installs.
         let (dispatch, complete) = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || insights.build()).unwrap();
-        let guard = tracing::dispatcher::set_default(&dispatch.unwrap());
+        let dispatch = dispatch.unwrap();
+        let guard = tracing::dispatcher::set_default(&dispatch);
+
+        // Never drop the subscriber.  While another test registers its own subscriber, `tracing-core` briefly holds a strong
+        // reference to every live subscriber under its registry lock.  If this test let go of its subscriber then, the drop would
+        // run under that lock, and the providers' drop-time events would try to take the same lock to register their callsites.
+        std::mem::forget(dispatch);
 
         if should_catch_panic {
             install_panic_hook();
