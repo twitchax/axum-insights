@@ -122,6 +122,7 @@
 
 use std::{
     backtrace::Backtrace,
+    borrow::Cow,
     collections::HashMap,
     error::Error,
     panic::{self, AssertUnwindSafe},
@@ -134,16 +135,20 @@ use futures::{future::BoxFuture, FutureExt};
 use http::StatusCode;
 use http_body_util::BodyExt;
 use hyper::Request;
-use opentelemetry::KeyValue;
-use opentelemetry_application_insights::HttpClient;
+use opentelemetry::{
+    trace::{SpanId, TraceId, TracerProvider},
+    InstrumentationScope, KeyValue,
+};
+use opentelemetry_application_insights::{Exporter, HttpClient, LiveMetricsSpanProcessor};
 use opentelemetry_sdk::{
     runtime::{RuntimeChannel, Tokio},
-    trace::Config,
+    trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider},
+    Resource,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use tower::{Layer, Service};
-use tracing::{Instrument, Level, Span};
-use tracing_subscriber::{filter::LevelFilter, prelude::__tracing_subscriber_SubscriberExt, Registry};
+use tracing::{Dispatch, Instrument, Level, Span, Subscriber};
+use tracing_subscriber::{filter::LevelFilter, prelude::__tracing_subscriber_SubscriberExt, registry::LookupSpan, Registry};
 
 // Re-exports.
 
@@ -380,12 +385,17 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
     ///
     /// This is a convenience method for [`AppInsights::with_trace_config`].
     pub fn with_service_config(self, namespace: impl AsRef<str>, name: impl AsRef<str>, servername: impl AsRef<str>) -> AppInsights<Ready, C, R, U, P> {
-        let config = Config::default().with_resource(opentelemetry_sdk::Resource::new(vec![
-            KeyValue::new("service.namespace", namespace.as_ref().to_owned()),
-            KeyValue::new("service.name", name.as_ref().to_owned()),
-            // KeyValue::new("ai.cloud.roleInstance", server_name.clone()), // Azure-specific resource attribute
-            KeyValue::new("service.instance.id", servername.as_ref().to_owned()), // General OpenTelemetry attribute
-        ]));
+        let mut config = Config::default();
+        config.resource = Cow::Owned(
+            Resource::builder_empty()
+                .with_attributes([
+                    KeyValue::new("service.namespace", namespace.as_ref().to_owned()),
+                    KeyValue::new("service.name", name.as_ref().to_owned()),
+                    // KeyValue::new("ai.cloud.roleInstance", server_name.clone()), // Azure-specific resource attribute
+                    KeyValue::new("service.instance.id", servername.as_ref().to_owned()), // General OpenTelemetry attribute
+                ])
+                .build(),
+        );
 
         AppInsights {
             connection_string: self.connection_string,
@@ -880,43 +890,22 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             });
         }
 
-        // This subscriber calculation needs to be separate in order to allow the type inference to work properly.
-        // Theoretically, we could do some magic with boxed traits to make it more readable, but this makes the types
-        // work nicely.
-        match self.subscriber {
-            Some(subscriber) => {
-                if let Some(connection_string) = self.connection_string {
-                    let tracer = opentelemetry_application_insights::new_pipeline_from_connection_string(connection_string)?
-                        .with_client(self.client)
-                        .with_live_metrics(self.enable_live_metrics)
-                        .with_trace_config(self.config)
-                        .with_sample_rate(self.sample_rate)
-                        .install_batch(self.batch_runtime);
+        let tracer = match self.connection_string {
+            Some(connection_string) => {
+                let exporter = Exporter::new_from_connection_string(connection_string, SharedClient(Arc::new(self.client)))?.with_sample_rate(self.sample_rate);
 
-                    let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
-                    let subscriber = subscriber.with(telemetry).with(self.minimum_level);
-                    tracing::subscriber::set_global_default(subscriber)?;
-                } else {
-                    tracing::subscriber::set_global_default(subscriber.with(self.minimum_level))?;
-                }
+                Some(build_tracer(&exporter, self.config, &self.batch_runtime, self.enable_live_metrics))
             }
-            None => {
-                if let Some(connection_string) = self.connection_string {
-                    let tracer = opentelemetry_application_insights::new_pipeline_from_connection_string(connection_string)?
-                        .with_client(self.client)
-                        .with_live_metrics(self.enable_live_metrics)
-                        .with_trace_config(self.config)
-                        .with_sample_rate(self.sample_rate)
-                        .install_batch(self.batch_runtime);
+            None => None,
+        };
 
-                    let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
-                    let subscriber = tracing_subscriber::registry().with(telemetry).with(self.minimum_level);
-                    tracing::subscriber::set_global_default(subscriber)?;
-                } else {
-                    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(self.minimum_level))?;
-                }
-            }
-        }
+        // The two arms build different subscriber types, so each is erased into a `Dispatch` before it is installed.
+        let dispatch = match self.subscriber {
+            Some(subscriber) => compose_subscriber(subscriber, tracer, self.minimum_level),
+            None => compose_subscriber(tracing_subscriber::registry(), tracer, self.minimum_level),
+        };
+
+        tracing::dispatcher::set_global_default(dispatch)?;
 
         if self.should_catch_panic {
             let default_panic = panic::take_hook();
@@ -946,6 +935,84 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             success_filter: self.success_filter,
             _phantom: std::marker::PhantomData,
         })
+    }
+}
+
+/// Builds the tracer provider that exports spans to Application Insights, installs it as the global
+/// tracer provider, and returns the tracer for the `tracing` layer.
+fn build_tracer<C, R>(exporter: &Exporter<SharedClient<C>>, config: Config, runtime: &R, enable_live_metrics: bool) -> SdkTracer
+where
+    C: HttpClient + 'static,
+    R: RuntimeChannel,
+{
+    // The provider builder has no way to take a whole `Config`, so it is applied field by field.
+    let Config {
+        sampler,
+        id_generator,
+        span_limits,
+        resource,
+        ..
+    } = config;
+
+    let mut builder = SdkTracerProvider::builder()
+        .with_sampler(sampler)
+        .with_id_generator(BoxedIdGenerator(id_generator))
+        .with_span_limits(span_limits)
+        .with_resource(resource.into_owned())
+        .with_span_processor(BatchSpanProcessor::builder(exporter.clone(), runtime.clone()).build());
+
+    if enable_live_metrics {
+        builder = builder.with_span_processor(LiveMetricsSpanProcessor::new(exporter.clone(), runtime.clone()));
+    }
+
+    let tracer_provider = builder.build();
+    let tracer = tracer_provider.tracer_with_scope(InstrumentationScope::builder(env!("CARGO_PKG_NAME")).with_version(env!("CARGO_PKG_VERSION")).build());
+
+    opentelemetry::global::set_tracer_provider(tracer_provider);
+
+    tracer
+}
+
+/// Stacks the telemetry layer and the level filter on top of the given subscriber.
+fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, minimum_level: LevelFilter) -> Dispatch
+where
+    T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
+{
+    let telemetry = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer));
+
+    Dispatch::new(subscriber.with(telemetry).with(minimum_level))
+}
+
+/// Shares one HTTP client between the exporters of every signal.
+///
+/// The exporter is only `Clone` when its client is, and a caller's client need not be.
+#[derive(Debug)]
+struct SharedClient<C>(Arc<C>);
+
+impl<C> Clone for SharedClient<C> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: HttpClient> HttpClient for SharedClient<C> {
+    async fn send_bytes(&self, request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Send + Sync>> {
+        self.0.send_bytes(request).await
+    }
+}
+
+/// Adapts the boxed id generator a [`Config`] holds to the provider builder, which only takes a concrete type.
+#[derive(Debug)]
+struct BoxedIdGenerator(Box<dyn IdGenerator>);
+
+impl IdGenerator for BoxedIdGenerator {
+    fn new_trace_id(&self) -> TraceId {
+        self.0.new_trace_id()
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        self.0.new_span_id()
     }
 }
 
@@ -1070,7 +1137,7 @@ where
             http.route = route.as_str(),
             http.response.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
-            otel.status_message = tracing::field::Empty,
+            otel.status_description = tracing::field::Empty,
             extra_fields = serde_json::to_string_pretty(&extra_fields).unwrap()
         );
 
@@ -1126,7 +1193,7 @@ where
                     .unwrap_or_else(|| status.is_success() || status.is_redirection() || status.is_informational());
 
                 // Get the span information about the response.
-                let (response, otel_status, otel_status_message) = if is_success {
+                let (response, otel_status, otel_status_description) = if is_success {
                     // The happy path!
                     (response, "OK", format!(r#"{{ "status": {} }}"#, status.as_u16()))
                 } else {
@@ -1170,7 +1237,7 @@ where
                 span.record("otel.status_code", otel_status);
 
                 if otel_status != "OK" {
-                    span.record("otel.status_message", otel_status_message);
+                    span.record("otel.status_description", otel_status_description);
                 }
 
                 Ok(response)
@@ -1193,7 +1260,7 @@ pub struct NoopClient;
 #[cfg(not(feature = "reqwest-client"))]
 #[async_trait::async_trait]
 impl HttpClient for NoopClient {
-    async fn send(&self, _request: Request<Vec<u8>>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Sync + Send>> {
+    async fn send_bytes(&self, _request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Sync + Send>> {
         Ok(Response::new(axum::body::Bytes::new()))
     }
 }
@@ -1262,6 +1329,11 @@ mod tests {
         }
     }
 
+    // A named handler, so the panic has a concrete return type rather than relying on never-type fallback.
+    async fn panicking_handler() -> StatusCode {
+        panic!("panic")
+    }
+
     #[tokio::test]
     async fn test_integration() {
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1294,7 +1366,7 @@ mod tests {
             .route("/succeed2", get(|| async { (StatusCode::NOT_MODIFIED, "") }))
             .route("/succeed3", get(|| async { (StatusCode::NOT_FOUND, "") }))
             .route("/fail1", get(|| async { WebError { status: 429, message: "foo".to_string() } }))
-            .route("/fail2", get(|| async { panic!("panic") }))
+            .route("/fail2", get(panicking_handler))
             .layer(layer);
 
         // Regular success.
@@ -1344,7 +1416,7 @@ mod tests {
         assert!(receiver
             .recv()
             .unwrap()
-            .starts_with("record|Record { values: ValueSet { otel.status_message: \"{\\n  \\\"status\\\": 429,\\n  \\\"message\\\": \\\"foo\\\"\\n}\""));
+            .starts_with("record|Record { values: ValueSet { otel.status_description: \"{\\n  \\\"status\\\": 429,\\n  \\\"message\\\": \\\"foo\\\"\\n}\""));
         assert_eq!("close", receiver.recv().unwrap());
 
         // Panic.
@@ -1361,7 +1433,7 @@ mod tests {
         assert!(receiver
             .recv()
             .unwrap()
-            .starts_with("record|Record { values: ValueSet { otel.status_message: \"{\\n  \\\"status\\\": 500,\\n  \\\"message\\\": \\\"Some(\\\\\\\"panic\\\\\\\")\\\"\\n}\""));
+            .starts_with("record|Record { values: ValueSet { otel.status_description: \"{\\n  \\\"status\\\": 500,\\n  \\\"message\\\": \\\"Some(\\\\\\\"panic\\\\\\\")\\\"\\n}\""));
         assert_eq!("close", receiver.recv().unwrap());
     }
 
