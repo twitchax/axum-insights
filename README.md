@@ -171,8 +171,10 @@ With logs on, spans are exported without their events, so each event lands exact
 and live metrics still counts exceptions.  The one visible difference is an event named `ai.custom`, which the exporter turns into a custom event when it rides on a span,
 and into a log message when it is a log.
 
-Events from the export pipeline itself (the `opentelemetry*`, `hyper`, `hyper_util`, `h2`, and `reqwest` targets) are left out of the logs, so sending telemetry never makes more of it.
-That leaves out the app's own `hyper` and `reqwest` events too.  Other layers on your subscriber still get them.
+Events from the export pipeline itself are left out of the logs, so sending telemetry never makes more of it.  Those are the events, and the `log` records a `tracing-log` bridge
+turns into events, from the `opentelemetry*` crates and the crates that send for them: `reqwest`, `hyper`, `hyper_util`, `hyper_rustls`, `h2`, `tokio_util`, `want`, `rustls`,
+`rustls_platform_verifier`, and `mio`.  That leaves out the app's own events from those crates too, such as its own `reqwest` calls and its own I/O.  Other layers on your
+subscriber still get them.
 
 ### Defaults
 

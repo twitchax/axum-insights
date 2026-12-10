@@ -1342,6 +1342,24 @@ where
     Dispatch::new(subscriber.with(spans).with(logs).with(minimum_level))
 }
 
+/// The crates on the export path, besides the `opentelemetry` ones, that emit `tracing` events, or `log` records that a
+/// `tracing-log` bridge turns into events, with the features any crate in the app may turn on.
+///
+/// This is the `reqwest-client` dependency tree of the exporter, filtered to the crates that log: the HTTP client and its
+/// connection pool, HTTP/2 and its framing, TLS and certificate checks, and the I/O driver.
+const EXPORT_PIPELINE_CRATES: &[&str] = &[
+    "reqwest",
+    "hyper",
+    "hyper_util",
+    "hyper_rustls",
+    "h2",
+    "tokio_util",
+    "want",
+    "rustls",
+    "rustls_platform_verifier",
+    "mio",
+];
+
 /// Whether an event comes from the crates that send the telemetry.
 ///
 /// The exporters run on the app's runtime, where OpenTelemetry cannot suppress their own events.  Exporting those as logs
@@ -1349,7 +1367,7 @@ where
 fn is_from_export_pipeline(target: &str) -> bool {
     let krate = target.split("::").next().unwrap_or(target);
 
-    krate.starts_with("opentelemetry") || matches!(krate, "hyper" | "hyper_util" | "h2" | "reqwest")
+    krate.starts_with("opentelemetry") || EXPORT_PIPELINE_CRATES.contains(&krate)
 }
 
 /// Exports each span without its events.
@@ -2268,14 +2286,62 @@ mod tests {
         let client = CapturingClient::default();
         let (_guard, telemetry) = install(exporting(&client).with_logs(true));
 
-        tracing::warn!(target: "opentelemetry_sdk", "pipeline warning");
-        tracing::warn!(target: "hyper_util::client::legacy", "pipeline warning");
-        tracing::warn!(target: "reqwest::connect", "pipeline warning");
+        // One event from each crate on the export path that logs, as those crates name their targets.
+        macro_rules! warn_from {
+            ($($target:literal),+) => {
+                $(tracing::warn!(target: $target, "pipeline warning");)+
+            };
+        }
+
+        warn_from!(
+            "opentelemetry",
+            "opentelemetry_sdk",
+            "opentelemetry-http",
+            "opentelemetry-application-insights",
+            "reqwest::connect",
+            "hyper::proto::h1::io",
+            "hyper_util::client::legacy::pool",
+            "hyper_rustls::connector",
+            "h2::codec::framed_read",
+            "tokio_util::codec::framed_impl",
+            "want",
+            "rustls::client::hs",
+            "rustls_platform_verifier::verification",
+            "mio::poll"
+        );
+
+        // Crates whose names only look like those, and the app's own modules named after them, still log.
         tracing::warn!(target: "hyperactive", "app warning");
+        tracing::warn!(target: "wanted::list", "app warning");
+        tracing::warn!(target: "app::rustls", "app warning");
         telemetry.shutdown().unwrap();
 
         assert!(messages_saying(&client, "pipeline warning").is_empty());
-        assert_eq!(messages_saying(&client, "app warning").len(), 1);
+        assert_eq!(messages_saying(&client, "app warning").len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_log_records_from_the_export_pipeline_are_not_exported() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true));
+
+        // `rustls` and `want` log through the `log` crate, which an app's `tracing-log` bridge turns into `tracing` events.
+        for target in [
+            "rustls::client::hs",
+            "rustls::conn",
+            "want",
+            "hyper_rustls::connector",
+            "rustls_platform_verifier::verification",
+            "mio::poll",
+        ] {
+            tracing_log::format_trace(&log::Record::builder().target(target).level(log::Level::Warn).args(format_args!("pipeline record")).build()).unwrap();
+        }
+
+        tracing_log::format_trace(&log::Record::builder().target("app::jobs").level(log::Level::Warn).args(format_args!("app record")).build()).unwrap();
+        telemetry.shutdown().unwrap();
+
+        assert!(messages_saying(&client, "pipeline record").is_empty());
+        assert_eq!(messages_saying(&client, "app record").len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
