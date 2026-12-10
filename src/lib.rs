@@ -2056,10 +2056,29 @@ mod tests {
         }
     }
 
-    /// Reports what the subscriber sees.  It ignores a closed channel, because once `test_integration` ends, this layer stays on the
-    /// global subscriber, and any thread without a default of its own, such as a shutdown thread, still reaches it.
+    /// Reports what the subscriber sees on the thread that made it.
+    ///
+    /// `test_integration` puts this layer on the global subscriber, which every thread without a default of its own also reaches,
+    /// such as the exporters' threads and other tests' threads.  Their spans and events would land among the ones the test checks,
+    /// so the layer leaves them out.  It also ignores a closed channel, because the layer outlives its test.
     struct TestSubscriberLayer {
         sender: Sender<String>,
+        thread: std::thread::ThreadId,
+    }
+
+    impl TestSubscriberLayer {
+        fn new(sender: Sender<String>) -> Self {
+            Self {
+                sender,
+                thread: std::thread::current().id(),
+            }
+        }
+
+        fn report(&self, message: String) {
+            if std::thread::current().id() == self.thread {
+                let _ = self.sender.send(message);
+            }
+        }
     }
 
     impl<S> Layer<S> for TestSubscriberLayer
@@ -2067,19 +2086,19 @@ mod tests {
         S: Subscriber,
     {
         fn on_new_span(&self, attrs: &span::Attributes<'_>, _id: &span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let _ = self.sender.send(format!("new|{}", attrs.metadata().name()));
+            self.report(format!("new|{}", attrs.metadata().name()));
         }
 
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let _ = self.sender.send(format!("event|{}", event.metadata().name()));
+            self.report(format!("event|{}", event.metadata().name()));
         }
 
         fn on_record(&self, _id: &span::Id, values: &span::Record<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let _ = self.sender.send(format!("record|{:?}", values));
+            self.report(format!("record|{:?}", values));
         }
 
         fn on_close(&self, _id: span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let _ = self.sender.send("close".to_string());
+            self.report("close".to_string());
         }
     }
 
@@ -2091,7 +2110,7 @@ mod tests {
     #[tokio::test]
     async fn test_integration() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer { sender: sender.clone() });
+        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer::new(sender.clone()));
 
         let i = AppInsights::default()
             .with_connection_string(None)
@@ -2194,7 +2213,7 @@ mod tests {
     #[tokio::test]
     async fn test_noop() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer { sender: sender.clone() });
+        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer::new(sender.clone()));
 
         let i = AppInsights::default()
             .with_connection_string(None)
@@ -2706,7 +2725,7 @@ mod tests {
         install_panic_hook();
 
         let (sender, receiver) = std::sync::mpsc::channel();
-        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer { sender });
+        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer::new(sender));
 
         tracing::subscriber::with_default(subscriber, || {
             let _ = std::panic::catch_unwind(|| panic!("boom"));
