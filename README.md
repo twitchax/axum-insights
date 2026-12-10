@@ -211,6 +211,8 @@ The signals flush at the same time, and if Application Insights doesn't answer i
 Pick a timeout that fits inside the time your host gives the process to stop, less the time the server takes to finish its requests.
 A signal that doesn't finish in time keeps a thread waiting on its exporter, so calling `force_flush` over and over while Application Insights can't be reached piles up threads.
 Once the runtime is gone, both fail at once.
+Nothing starts until the future is first polled.  After that, dropping it, such as when `tokio::time::timeout` gives up on it, doesn't stop the work: it finishes in the
+background.
 
 ```rust
 use axum::{routing::get, Router};

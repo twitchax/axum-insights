@@ -1693,6 +1693,9 @@ impl<P, E> AppInsightsComplete<P, E> {
     /// A signal that does not finish in time keeps a thread waiting on its exporter until the exporter answers, so calling this
     /// over and over while Application Insights cannot be reached piles up threads.
     ///
+    /// Nothing starts until the future is first polled.  After that, dropping it, such as when `tokio::time::timeout` gives up
+    /// on it, doesn't stop the flush: it finishes in the background.
+    ///
     /// ```
     /// use axum_insights::AppInsights;
     ///
@@ -1725,6 +1728,10 @@ impl<P, E> AppInsightsComplete<P, E> {
     /// be reached.  When the time runs out, it returns an error naming the signals that did not finish, and those keep trying in
     /// the background until the process exits.  Once the runtime is gone, it fails at once, with an error saying the exporters'
     /// channels are closed.
+    ///
+    /// Nothing starts until the future is first polled.  After that, dropping it, such as when `tokio::time::timeout` gives up
+    /// on it, doesn't stop the shutdown: it finishes in the background, and a later call returns an error, as any second call
+    /// does.
     ///
     /// Don't block a runtime's thread on it, such as with `futures::executor::block_on` inside a current-thread runtime: the
     /// exporters need that thread, so nothing is sent until the timeout runs out.  From synchronous code outside the runtime,
@@ -3232,6 +3239,82 @@ mod tests {
         assert_eq!(client.items("RemoteDependency").len(), 1);
         assert_eq!(messages_saying(&client, "working").len(), 1);
         assert_eq!(client.items("Metric").len(), 1);
+    }
+
+    /// An HTTP client that holds every post until the test opens its gate, then keeps it as `CapturingClient` does.
+    #[derive(Clone, Debug)]
+    struct GatedClient {
+        capturing: CapturingClient,
+        /// Notified when a post reaches the gate.
+        arrived: Arc<tokio::sync::Notify>,
+        /// Closed until the test adds a permit.
+        gate: Arc<tokio::sync::Semaphore>,
+        /// Notified when a post has been kept.
+        kept: Arc<tokio::sync::Notify>,
+    }
+
+    impl Default for GatedClient {
+        fn default() -> Self {
+            Self {
+                capturing: CapturingClient::default(),
+                arrived: Arc::default(),
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                kept: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for GatedClient {
+        async fn send_bytes(&self, request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Send + Sync>> {
+            self.arrived.notify_one();
+            let _permit = self.gate.acquire().await?;
+
+            let response = self.capturing.send_bytes(request).await;
+            self.kept.notify_one();
+
+            response
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_shutdown_future_does_not_stop_the_shutdown() {
+        let _global_meter_provider = lock_global_meter_provider().await;
+        let client = GatedClient::default();
+        let insights = AppInsights::default()
+            .with_connection_string(CONNECTION_STRING.to_owned())
+            .with_service_config("namespace", "name", "servername")
+            .with_client(client.clone())
+            .with_logs(true)
+            .with_metrics(true)
+            .with_shutdown_timeout(Duration::from_secs(30));
+        let (_guard, telemetry) = install(insights);
+
+        tracing::info_span!("job").in_scope(|| tracing::info!("working"));
+        opentelemetry::global::meter("tests").u64_counter("jobs").build().add(1, &[]);
+
+        // Drop the shutdown once its first upload is held at the gate, as `tokio::time::timeout` would.
+        tokio::select! {
+            biased;
+            result = telemetry.shutdown() => panic!("the shutdown finished while its upload was held: {result:?}"),
+            () = client.arrived.notified() => {}
+        }
+
+        client.gate.add_permits(1);
+
+        let everything_kept = async {
+            let capturing = &client.capturing;
+
+            while capturing.items("RemoteDependency").is_empty() || messages_saying(capturing, "working").is_empty() || capturing.items("Metric").is_empty() {
+                client.kept.notified().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), everything_kept).await.unwrap();
+
+        let error = telemetry.shutdown().await.unwrap_err().to_string();
+        for signal in ["traces", "logs", "metrics"] {
+            assert!(error.contains(&format!("{signal}: Shutdown already invoked")), "{error}");
+        }
     }
 
     /// An operation that takes no time.
