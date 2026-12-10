@@ -133,7 +133,7 @@ use std::{
 
 use axum::{body::Body, extract::MatchedPath, response::Response, RequestPartsExt};
 use futures::{future::BoxFuture, FutureExt};
-use http::StatusCode;
+use http::{HeaderName, StatusCode};
 use http_body_util::BodyExt;
 use hyper::Request;
 use opentelemetry::{
@@ -176,6 +176,38 @@ pub mod exports {
     pub use tracing;
     pub use tracing_opentelemetry;
     pub use tracing_subscriber;
+}
+
+// URL mappers.
+
+/// Ready-made URL mappers for [`AppInsights::with_url_mapper`].
+///
+/// By default, each request records its full URI as `url.full`, query string included.  A query string or a path parameter can
+/// carry something private, such as an invite token, and these mappers record less of the URI.
+///
+/// ```
+/// use axum_insights::{url_mapper, AppInsights, Ready};
+///
+/// let i: AppInsights<Ready> = AppInsights::default()
+///     .with_connection_string(None)
+///     .with_service_config("namespace", "name", "servername")
+///     .with_url_mapper(url_mapper::route_template);
+/// ```
+pub mod url_mapper {
+    use axum::extract::MatchedPath;
+    use http::request::Parts;
+
+    /// Records the route that matched the request, such as `/invite/{token}`, so neither path parameters nor the query string are recorded.
+    ///
+    /// A request that matched no route, such as one that reached a fallback handler, records its path without the query string.
+    pub fn route_template(parts: &Parts) -> String {
+        parts.extensions.get::<MatchedPath>().map_or_else(|| path(parts), |matched_path| matched_path.as_str().to_owned())
+    }
+
+    /// Records the request's path without the query string.
+    pub fn path(parts: &Parts) -> String {
+        parts.uri.path().to_owned()
+    }
 }
 
 // Traits.
@@ -249,6 +281,7 @@ pub struct Ready;
 type OptionalPanicMapper<E> = Option<Arc<dyn Fn(String) -> (u16, E) + Send + Sync + 'static>>;
 type OptionalFieldMapper = Option<Arc<dyn Fn(&http::request::Parts) -> HashMap<String, String> + Send + Sync + 'static>>;
 type OptionalSuccessFilter = Option<Arc<dyn Fn(StatusCode) -> bool + Send + Sync + 'static>>;
+type OptionalUrlMapper = Option<Arc<dyn Fn(&http::request::Parts) -> String + Send + Sync + 'static>>;
 
 /// The complete [`AppInsights`] builder struct.
 ///
@@ -259,6 +292,8 @@ pub struct AppInsightsComplete<P, E> {
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
     success_filter: OptionalSuccessFilter,
+    url_mapper: OptionalUrlMapper,
+    client_address_header: Option<HeaderName>,
     tracer_provider: Option<SdkTracerProvider>,
     logger_provider: Option<SdkLoggerProvider>,
     meter_provider: Option<SdkMeterProvider>,
@@ -276,6 +311,8 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     enable_live_metrics: bool,
     enable_logs: bool,
     enable_metrics: bool,
+    client_address_header: Option<HeaderName>,
+    url_mapper: OptionalUrlMapper,
     sample_rate: f64,
     batch_runtime: R,
     minimum_level: LevelFilter,
@@ -299,6 +336,8 @@ impl Default for AppInsights<Base> {
             enable_live_metrics: false,
             enable_logs: false,
             enable_metrics: false,
+            client_address_header: Some(HeaderName::from_static("x-forwarded-for")),
+            url_mapper: None,
             sample_rate: 1.0,
             batch_runtime: Tokio,
             minimum_level: LevelFilter::INFO,
@@ -325,6 +364,8 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     enable_live_metrics: bool,
     enable_logs: bool,
     enable_metrics: bool,
+    client_address_header: Option<HeaderName>,
+    url_mapper: OptionalUrlMapper,
     sample_rate: f64,
     batch_runtime: R,
     minimum_level: LevelFilter,
@@ -348,6 +389,8 @@ impl Default for AppInsights<Base> {
             enable_live_metrics: false,
             enable_logs: false,
             enable_metrics: false,
+            client_address_header: Some(HeaderName::from_static("x-forwarded-for")),
+            url_mapper: None,
             sample_rate: 1.0,
             batch_runtime: Tokio,
             minimum_level: LevelFilter::INFO,
@@ -381,6 +424,8 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -428,6 +473,8 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -460,6 +507,8 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -497,6 +546,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -530,6 +581,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: should_collect_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -603,6 +656,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -636,6 +691,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level,
@@ -669,6 +726,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -705,6 +764,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: runtime,
             minimum_level: self.minimum_level,
@@ -737,6 +798,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -772,6 +835,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -812,6 +877,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -851,6 +918,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -895,6 +964,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -906,6 +977,63 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             success_filter: Some(Arc::new(success_filter)),
             _phantom1: std::marker::PhantomData,
             _phantom2: std::marker::PhantomData,
+        }
+    }
+
+    /// Sets the function that decides what each request records as `url.full`, the URL Application Insights shows for it.
+    /// The default records the full URI, query string included.
+    ///
+    /// The function gets the request's parts.  The [`url_mapper`] module has two ready-made mappers:
+    /// [`url_mapper::route_template`] records the matched route, such as `/invite/{token}`, and [`url_mapper::path`] records the
+    /// path without the query string.
+    ///
+    /// ```
+    /// use axum_insights::{url_mapper, AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_url_mapper(url_mapper::route_template);
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_url_mapper(|parts| format!("https://example.com{}", parts.uri.path()));
+    /// ```
+    pub fn with_url_mapper<F>(self, url_mapper: F) -> AppInsights<Ready, C, R, U, P, E>
+    where
+        F: Fn(&http::request::Parts) -> String + Send + Sync + 'static,
+    {
+        AppInsights {
+            url_mapper: Some(Arc::new(url_mapper)),
+            ..self
+        }
+    }
+
+    /// Sets the request header that each request's `client.address`, the client IP Application Insights shows for it, is read from.
+    /// The default is `x-forwarded-for`.
+    ///
+    /// The first comma-separated entry of the header is recorded, and a request without the header records `unknown`.  Behind a
+    /// proxy that sets its own header, such as `cf-connecting-ip`, name that header.  Pass `None` to record no client address at all.
+    ///
+    /// ```
+    /// use axum::http::HeaderName;
+    /// use axum_insights::{AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_client_address_header(HeaderName::from_static("cf-connecting-ip"));
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_client_address_header(None);
+    /// ```
+    pub fn with_client_address_header(self, client_address_header: impl Into<Option<HeaderName>>) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights {
+            client_address_header: client_address_header.into(),
+            ..self
         }
     }
 
@@ -941,6 +1069,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -1008,6 +1138,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                     field_mapper: None,
                     panic_mapper: None,
                     success_filter: None,
+                    url_mapper: None,
+                    client_address_header: None,
                     tracer_provider: None,
                     logger_provider: None,
                     meter_provider: None,
@@ -1047,6 +1179,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 field_mapper: self.field_mapper,
                 panic_mapper: self.panic_mapper,
                 success_filter: self.success_filter,
+                url_mapper: self.url_mapper,
+                client_address_header: self.client_address_header,
                 tracer_provider,
                 logger_provider,
                 meter_provider,
@@ -1282,6 +1416,8 @@ impl<P, E> AppInsightsComplete<P, E> {
             field_mapper: self.field_mapper.clone(),
             panic_mapper: self.panic_mapper.clone(),
             success_filter: self.success_filter.clone(),
+            url_mapper: self.url_mapper.clone(),
+            client_address_header: self.client_address_header.clone(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -1353,6 +1489,8 @@ pub struct AppInsightsLayer<P, E> {
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
     success_filter: OptionalSuccessFilter,
+    url_mapper: OptionalUrlMapper,
+    client_address_header: Option<HeaderName>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -1366,6 +1504,8 @@ impl<S, P, E> Layer<S> for AppInsightsLayer<P, E> {
             field_mapper: self.field_mapper.clone(),
             panic_mapper: self.panic_mapper.clone(),
             success_filter: self.success_filter.clone(),
+            url_mapper: self.url_mapper.clone(),
+            client_address_header: self.client_address_header.clone(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -1383,6 +1523,8 @@ pub struct AppInsightsMiddleware<S, P, E> {
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
     success_filter: OptionalSuccessFilter,
+    url_mapper: OptionalUrlMapper,
+    client_address_header: Option<HeaderName>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -1409,12 +1551,15 @@ where
 
         // Get all of the basic request information.
         let method = request.method().to_string();
-        let uri = request.uri().to_string();
-        let client_ip = request.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).unwrap_or("unknown").to_string();
-        let client_ip = client_ip.split(',').next().unwrap_or("unknown");
+        let client_address = self.client_address_header.as_ref().map(|header| {
+            let value = request.headers().get(header).and_then(|v| v.to_str().ok()).unwrap_or("unknown");
 
-        // Spit the request into parts, and extract the route, and any extra fields.
+            value.split(',').next().unwrap_or(value).trim().to_owned()
+        });
+
+        // Spit the request into parts, and extract the url, the route, and any extra fields.
         let (mut parts, body) = request.into_parts();
+        let url = self.url_mapper.as_ref().map_or_else(|| parts.uri.to_string(), |f| f(&parts));
         let route = futures::executor::block_on(parts.extract::<MatchedPath>())
             .map(|m| m.as_str().to_owned())
             .unwrap_or_else(|_| "unknown".to_owned());
@@ -1428,8 +1573,8 @@ where
             "request",
             otel.kind = "server",
             http.request.method = method.as_str(),
-            url.full = uri.as_str(),
-            client.address = client_ip,
+            url.full = url.as_str(),
+            client.address = client_address.as_deref(),
             http.route = route.as_str(),
             http.response.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
@@ -1779,6 +1924,11 @@ mod tests {
 
             self.envelopes.lock().unwrap().iter().filter(|envelope| envelope["name"] == name.as_str()).cloned().collect()
         }
+
+        /// Every captured envelope, as one JSON string.
+        fn raw(&self) -> String {
+            serde_json::to_string(&*self.envelopes.lock().unwrap()).unwrap()
+        }
     }
 
     #[async_trait::async_trait]
@@ -1832,8 +1982,11 @@ mod tests {
 
     /// Sends one `GET` through the app, and returns the response status.
     async fn get_status(app: &mut Router<()>, uri: &str) -> StatusCode {
-        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        send(app, Request::builder().uri(uri).body(Body::empty()).unwrap()).await
+    }
 
+    /// Sends the request through the app, and returns the response status.
+    async fn send(app: &mut Router<()>, request: Request<Body>) -> StatusCode {
         <axum::Router as tower::ServiceExt<Request<Body>>>::ready(app).await.unwrap().call(request).await.unwrap().status()
     }
 
@@ -2051,5 +2204,161 @@ mod tests {
         assert_eq!(metrics[0]["data"]["baseData"]["metrics"][0]["value"], 5.0);
         assert_eq!(metrics[0]["data"]["baseData"]["properties"]["channel"], "email");
         assert_eq!(metrics[0]["tags"]["ai.cloud.role"], "namespace.name");
+    }
+
+    /// A `GET` of an invite link with a query string, from a client behind two proxies, the last of which also names the client in its own header.
+    fn invite_request() -> Request<Body> {
+        Request::builder()
+            .uri("/invite/abc123?next=/x")
+            .header("x-forwarded-for", "203.0.113.7, 198.51.100.1")
+            .header("cf-connecting-ip", "192.0.2.9")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// An app whose one route takes a path parameter.
+    fn invite_app(telemetry: &AppInsightsComplete<(), ()>) -> Router<()> {
+        Router::new().route("/invite/{token}", get(logging_handler)).layer(telemetry.layer())
+    }
+
+    /// Asserts that the captured telemetry mentions none of the given strings anywhere.
+    fn assert_never_sent(client: &CapturingClient, secrets: &[&str]) {
+        let raw = client.raw();
+
+        for secret in secrets {
+            assert!(!raw.contains(secret), "`{secret}` was sent: {raw}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn by_default_the_full_uri_and_the_forwarded_for_address_are_recorded() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["name"], "GET /invite/{token}");
+        assert_eq!(requests[0]["data"]["baseData"]["url"], "/invite/abc123?next=/x");
+        assert_eq!(requests[0]["data"]["baseData"]["source"], "203.0.113.7");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_route_template_mapper_records_the_route_instead_of_the_path_and_query() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_url_mapper(url_mapper::route_template));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["url"], "/invite/{token}");
+        assert_eq!(requests[0]["data"]["baseData"]["properties"]["url.full"], "/invite/{token}");
+        assert_eq!(messages_saying(&client, "loading the page").len(), 1);
+        assert_never_sent(&client, &["abc123", "next"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_route_template_mapper_records_the_path_of_a_request_no_route_matched() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_url_mapper(url_mapper::route_template));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(get_status(&mut app, "/nowhere?next=/x").await, StatusCode::NOT_FOUND);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["url"], "/nowhere");
+        assert_never_sent(&client, &["next"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_path_mapper_records_the_path_without_the_query() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_url_mapper(url_mapper::path));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["url"], "/invite/abc123");
+        assert_never_sent(&client, &["next"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_client_address_header_no_ip_is_recorded() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_client_address_header(None));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]["data"]["baseData"].get("source").is_none());
+        assert!(requests[0]["data"]["baseData"]["properties"].get("client.address").is_none());
+        assert_eq!(messages_saying(&client, "loading the page").len(), 1);
+        assert_never_sent(&client, &["203.0.113.7", "198.51.100.1", "192.0.2.9"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_client_address_comes_from_the_configured_header() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_client_address_header(HeaderName::from_static("cf-connecting-ip")));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["source"], "192.0.2.9");
+        assert_never_sent(&client, &["203.0.113.7", "198.51.100.1"]);
+    }
+
+    /// A handler for an invite link whose token matches no invite.
+    async fn missing_invite_handler() -> StatusCode {
+        tracing::warn!("no such invite");
+
+        StatusCode::NOT_FOUND
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_privacy_options_logs_and_a_500_cutoff_work_together() {
+        let client = CapturingClient::default();
+        let insights = exporting(&client)
+            .with_logs(true)
+            .with_url_mapper(url_mapper::route_template)
+            .with_client_address_header(None)
+            .with_success_filter(|status| status.as_u16() < 500);
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/invite/{token}", get(missing_invite_handler)).layer(telemetry.layer());
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::NOT_FOUND);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["url"], "/invite/{token}");
+        assert_eq!(requests[0]["data"]["baseData"]["responseCode"], "404");
+        assert_eq!(requests[0]["data"]["baseData"]["success"], true);
+        assert!(requests[0]["data"]["baseData"].get("source").is_none());
+        assert!(client.items("Exception").is_empty());
+
+        let messages = messages_saying(&client, "no such invite");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["data"]["baseData"]["severityLevel"], 2);
+        assert_eq!(messages[0]["tags"]["ai.operation.id"], requests[0]["tags"]["ai.operation.id"]);
+
+        assert_never_sent(&client, &["abc123", "next", "203.0.113.7", "198.51.100.1", "192.0.2.9"]);
     }
 }
