@@ -93,7 +93,7 @@ let telemetry = AppInsights::default()
         status.is_success() || status.is_redirection() || status.is_informational() || status == http::StatusCode::NOT_FOUND
     })
     // Sets what each request records as its URL.  Default is the full URI, query string included.
-    .with_url_mapper(url_mapper::route_template)
+    .with_url_mapper(url_mapper::route_template_or_unmatched)
     // Sets the header the client address is read from, or None for no client address.  Default is `x-forwarded-for`.
     .with_client_address_header(HeaderName::from_static("cf-connecting-ip"))
     // Sets the common error type for the application, and will automatically extract information from handlers that return that error.
@@ -232,10 +232,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 By default, each request records its full URI, query string included, as `url.full`, and its client IP, from `x-forwarded-for`, as `client.address`.
 Application Insights shows them as the request's URL and client IP.
 
-* `with_url_mapper(url_mapper::route_template)` records the matched route instead, such as `/invite/{token}`, so neither path parameters nor the query string leave the app.
-  A request that matched no route records its path without the query string.
+* `with_url_mapper(url_mapper::route_template_or_unmatched)` records the matched route instead, such as `/invite/{token}`, and `<unmatched>` for a request that no route matched,
+  so neither the path nor the query string ever leaves the app.  Use this one when a path can carry a secret.
+* `with_url_mapper(url_mapper::route_template)` records the matched route too, but a request that no route matched records its path without the query string, path parameters
+  included.  No route matches a request that reached the fallback, such as a link with a typo, a trailing slash, or an extra segment.
 * `with_url_mapper(url_mapper::path)` records the path without the query string.
 * `with_url_mapper(|parts| ...)` records whatever your function returns.
+
+The route is only known once the router has matched the request, so add the layer with `Router::layer` after the routes, as in the example.  A layer that wraps the router
+from outside, such as a `tower::ServiceBuilder` around it, sees no route for any request: `route_template_or_unmatched` then records `<unmatched>` for every request, and
+`route_template` records every path.
 * `with_client_address_header(None)` records no client IP.  `with_client_address_header(HeaderName::from_static("cf-connecting-ip"))` reads it from a header your proxy sets instead.
 
 Nothing else this library records carries the query string: the route (`http.route`) and the operation name hold the route template.  A few things can still carry private data, so check them too:

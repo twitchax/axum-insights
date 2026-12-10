@@ -80,7 +80,7 @@
 //!         status.is_success() || status.is_redirection() || status.is_informational() || status == http::StatusCode::NOT_FOUND
 //!     })
 //!     // Sets what each request records as its URL.  Default is the full URI, query string included.
-//!     .with_url_mapper(url_mapper::route_template)
+//!     .with_url_mapper(url_mapper::route_template_or_unmatched)
 //!     // Sets the header the client address is read from, or None for no client address.  Default is `x-forwarded-for`.
 //!     .with_client_address_header(HeaderName::from_static("cf-connecting-ip"))
 //!     // Sets the common error type for the application, and will automatically extract information from handlers that return that error.
@@ -204,7 +204,11 @@ pub mod exports {
 /// Ready-made URL mappers for [`AppInsights::with_url_mapper`].
 ///
 /// By default, each request records its full URI as `url.full`, query string included.  A query string or a path parameter can
-/// carry something private, such as an invite token, and these mappers record less of the URI.
+/// carry something private, such as an invite token, and these mappers record less of the URI.  When a path can carry a secret,
+/// use [`url_mapper::route_template_or_unmatched`]: it is the only one that never records a path.
+///
+/// The route is only known once the router has matched the request, so add the layer with [`axum::Router::layer`] after the
+/// routes.  A layer that wraps the router from outside, such as a `tower::ServiceBuilder` around it, sees no route for any request.
 ///
 /// ```
 /// use axum_insights::{url_mapper, AppInsights, Ready};
@@ -212,15 +216,30 @@ pub mod exports {
 /// let i: AppInsights<Ready> = AppInsights::default()
 ///     .with_connection_string(None)
 ///     .with_service_config("namespace", "name", "servername")
-///     .with_url_mapper(url_mapper::route_template);
+///     .with_url_mapper(url_mapper::route_template_or_unmatched);
 /// ```
 pub mod url_mapper {
     use axum::extract::MatchedPath;
     use http::request::Parts;
 
-    /// Records the route that matched the request, such as `/invite/{token}`, so neither path parameters nor the query string are recorded.
+    /// What [`route_template_or_unmatched`] records for a request that no route matched.
+    pub const UNMATCHED: &str = "<unmatched>";
+
+    /// Records the route that matched the request, such as `/invite/{token}`, or [`UNMATCHED`] when no route matched, so neither
+    /// the path nor the query string is ever recorded.
     ///
-    /// A request that matched no route, such as one that reached a fallback handler, records its path without the query string.
+    /// No route matches a request that reached the fallback, such as a link with a typo, a trailing slash, or an extra segment.
+    /// No route matches any request when the layer wraps the router from outside, so every request records [`UNMATCHED`] then.
+    pub fn route_template_or_unmatched(parts: &Parts) -> String {
+        parts.extensions.get::<MatchedPath>().map_or(UNMATCHED, MatchedPath::as_str).to_owned()
+    }
+
+    /// Records the route that matched the request, such as `/invite/{token}`, or the request's path without the query string when
+    /// no route matched.
+    ///
+    /// The path, path parameters included, is recorded for a request that reached the fallback, such as a link with a typo, a
+    /// trailing slash, or an extra segment, and for every request when the layer wraps the router from outside.  When a path can
+    /// carry a secret, use [`route_template_or_unmatched`] instead.
     pub fn route_template(parts: &Parts) -> String {
         parts.extensions.get::<MatchedPath>().map_or_else(|| path(parts), |matched_path| matched_path.as_str().to_owned())
     }
@@ -1053,9 +1072,15 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets the function that decides what each request records as `url.full`, the URL Application Insights shows for it.
     /// The default records the full URI, query string included.
     ///
-    /// The function gets the request's parts.  The [`url_mapper`] module has two ready-made mappers:
-    /// [`url_mapper::route_template`] records the matched route, such as `/invite/{token}`, and [`url_mapper::path`] records the
-    /// path without the query string.
+    /// The function gets the request's parts.  The [`url_mapper`] module has three ready-made mappers:
+    ///
+    /// * [`url_mapper::route_template_or_unmatched`] records the matched route, such as `/invite/{token}`, and a placeholder when
+    ///   no route matched, so it never records a path.  Use it when a path can carry a secret.
+    /// * [`url_mapper::route_template`] records the matched route, and the path without the query string when no route matched.
+    /// * [`url_mapper::path`] records the path without the query string.
+    ///
+    /// The route is only known once the router has matched the request, so add the layer with [`axum::Router::layer`] after the
+    /// routes.
     ///
     /// ```
     /// use axum_insights::{url_mapper, AppInsights, Ready};
@@ -1063,7 +1088,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
-    ///     .with_url_mapper(url_mapper::route_template);
+    ///     .with_url_mapper(url_mapper::route_template_or_unmatched);
     ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
@@ -2549,6 +2574,73 @@ mod tests {
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["data"]["baseData"]["url"], "/nowhere");
+        assert_never_sent(&client, &["next"]);
+    }
+
+    /// The `url` of the one captured request.
+    fn recorded_url(client: &CapturingClient) -> serde_json::Value {
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+
+        requests[0]["data"]["baseData"]["url"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_strict_route_mapper_records_the_route_of_a_request_a_route_matched() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_url_mapper(url_mapper::route_template_or_unmatched));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(recorded_url(&client), "/invite/{token}");
+        assert_never_sent(&client, &["abc123", "next"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_strict_route_mapper_records_a_placeholder_for_a_request_no_route_matched() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_url_mapper(url_mapper::route_template_or_unmatched));
+        let mut app = invite_app(&telemetry);
+
+        assert_eq!(get_status(&mut app, "/invite/abc123/extra?next=/x").await, StatusCode::NOT_FOUND);
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(recorded_url(&client), url_mapper::UNMATCHED);
+        assert_never_sent(&client, &["abc123", "next"]);
+    }
+
+    /// Sends the invite request through an app whose telemetry layer wraps the router from outside, the way a
+    /// `tower::ServiceBuilder` around the router does, so the layer runs before the router has matched the request.
+    async fn send_through_a_layer_around_the_router(telemetry: &AppInsightsComplete<(), ()>) -> StatusCode {
+        let router: Router<()> = Router::new().route("/invite/{token}", get(logging_handler));
+        let app = tower::Layer::layer(&telemetry.layer(), router);
+
+        tower::ServiceExt::oneshot(app, invite_request()).await.unwrap().status()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_strict_route_mapper_records_a_placeholder_when_the_layer_wraps_the_router() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_url_mapper(url_mapper::route_template_or_unmatched));
+
+        assert_eq!(send_through_a_layer_around_the_router(&telemetry).await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(recorded_url(&client), url_mapper::UNMATCHED);
+        assert_never_sent(&client, &["abc123", "next"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_route_template_mapper_records_the_path_when_the_layer_wraps_the_router() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_url_mapper(url_mapper::route_template));
+
+        assert_eq!(send_through_a_layer_around_the_router(&telemetry).await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(recorded_url(&client), "/invite/abc123");
         assert_never_sent(&client, &["next"]);
     }
 
