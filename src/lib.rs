@@ -126,7 +126,7 @@ use std::{
     collections::HashMap,
     error::Error,
     panic::{self, AssertUnwindSafe},
-    sync::Arc,
+    sync::{Arc, Once},
     task::{Context, Poll},
 };
 
@@ -141,6 +141,7 @@ use opentelemetry::{
 };
 use opentelemetry_application_insights::{Exporter, HttpClient, LiveMetricsSpanProcessor};
 use opentelemetry_sdk::{
+    error::OTelSdkResult,
     runtime::{RuntimeChannel, Tokio},
     trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider},
     Resource,
@@ -243,11 +244,13 @@ type OptionalSuccessFilter = Option<Arc<dyn Fn(StatusCode) -> bool + Send + Sync
 /// The complete [`AppInsights`] builder struct.
 ///
 /// This struct is returned from [`AppInsights::build_and_set_global_default`], and it is used to create the [`AppInsightsLayer`].
+/// Keep it until the app exits, so that [`AppInsightsComplete::shutdown`] can send the telemetry that is still waiting in a batch.
 pub struct AppInsightsComplete<P, E> {
     is_noop: bool,
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
     success_filter: OptionalSuccessFilter,
+    tracer_provider: Option<SdkTracerProvider>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -450,6 +453,9 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
 impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets the HTTP client to use for sending telemetry.  The default is reqwest async client.
     ///
+    /// Any type that implements [`HttpClient`](opentelemetry_application_insights::HttpClient) works.  It should be an
+    /// async client that runs on the runtime given to [`AppInsights::with_runtime`], since the exporters send from that runtime.
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     ///
@@ -458,7 +464,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     ///     .with_service_config("namespace", "name", "servername")
     ///     .with_client(reqwest::Client::new());
     /// ```
-    pub fn with_client(self, client: C) -> AppInsights<Ready, C, R, U, P, E> {
+    pub fn with_client<T>(self, client: T) -> AppInsights<Ready, T, R, U, P, E> {
         AppInsights {
             connection_string: self.connection_string,
             config: self.config,
@@ -880,67 +886,79 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         R: RuntimeChannel,
         U: tracing_subscriber::layer::SubscriberExt + for<'span> tracing_subscriber::registry::LookupSpan<'span> + Send + Sync + 'static,
     {
-        if self.is_noop {
-            return Ok(AppInsightsComplete {
-                is_noop: true,
-                field_mapper: None,
-                panic_mapper: None,
-                success_filter: None,
-                _phantom: std::marker::PhantomData,
-            });
+        let should_catch_panic = self.should_catch_panic;
+        let (dispatch, complete) = self.build()?;
+
+        if let Some(dispatch) = dispatch {
+            tracing::dispatcher::set_global_default(dispatch)?;
+
+            if should_catch_panic {
+                install_panic_hook();
+            }
         }
 
-        let tracer = match self.connection_string {
+        Ok(complete)
+    }
+
+    /// Builds the exporters and the subscriber, without installing the subscriber.
+    ///
+    /// There is no subscriber when the layer is a noop.
+    #[allow(clippy::type_complexity)]
+    fn build(self) -> Result<(Option<Dispatch>, AppInsightsComplete<P, E>), Box<dyn Error + Send + Sync + 'static>>
+    where
+        C: HttpClient + 'static,
+        R: RuntimeChannel,
+        U: tracing_subscriber::layer::SubscriberExt + for<'span> tracing_subscriber::registry::LookupSpan<'span> + Send + Sync + 'static,
+    {
+        if self.is_noop {
+            return Ok((
+                None,
+                AppInsightsComplete {
+                    is_noop: true,
+                    field_mapper: None,
+                    panic_mapper: None,
+                    success_filter: None,
+                    tracer_provider: None,
+                    _phantom: std::marker::PhantomData,
+                },
+            ));
+        }
+
+        let tracer_provider = match self.connection_string {
             Some(connection_string) => {
                 let exporter = Exporter::new_from_connection_string(connection_string, SharedClient(Arc::new(self.client)))?.with_sample_rate(self.sample_rate);
 
-                Some(build_tracer(&exporter, self.config, &self.batch_runtime, self.enable_live_metrics))
+                Some(build_tracer_provider(&exporter, self.config, &self.batch_runtime, self.enable_live_metrics))
             }
             None => None,
         };
 
-        // The two arms build different subscriber types, so each is erased into a `Dispatch` before it is installed.
+        let tracer = tracer_provider
+            .as_ref()
+            .map(|provider| provider.tracer_with_scope(InstrumentationScope::builder(env!("CARGO_PKG_NAME")).with_version(env!("CARGO_PKG_VERSION")).build()));
+
+        // The two arms build different subscriber types, so each is erased into a `Dispatch`.
         let dispatch = match self.subscriber {
             Some(subscriber) => compose_subscriber(subscriber, tracer, self.minimum_level),
             None => compose_subscriber(tracing_subscriber::registry(), tracer, self.minimum_level),
         };
 
-        tracing::dispatcher::set_global_default(dispatch)?;
-
-        if self.should_catch_panic {
-            let default_panic = panic::take_hook();
-
-            panic::set_hook(Box::new(move |p| {
-                let payload_string = format!("{:?}", p.payload().downcast_ref::<&str>());
-                let backtrace = Backtrace::force_capture().to_string();
-
-                tracing::event!(
-                    name: "exception",
-                    Level::ERROR,
-                    ai.customEvent.name = "exception",
-                    "exception.type" = "PANIC",
-                    exception.message = payload_string,
-                    exception.stacktrace = backtrace,
-                    "exception"
-                );
-
-                default_panic(p);
-            }));
-        }
-
-        Ok(AppInsightsComplete {
-            is_noop: false,
-            field_mapper: self.field_mapper,
-            panic_mapper: self.panic_mapper,
-            success_filter: self.success_filter,
-            _phantom: std::marker::PhantomData,
-        })
+        Ok((
+            Some(dispatch),
+            AppInsightsComplete {
+                is_noop: false,
+                field_mapper: self.field_mapper,
+                panic_mapper: self.panic_mapper,
+                success_filter: self.success_filter,
+                tracer_provider,
+                _phantom: std::marker::PhantomData,
+            },
+        ))
     }
 }
 
-/// Builds the tracer provider that exports spans to Application Insights, installs it as the global
-/// tracer provider, and returns the tracer for the `tracing` layer.
-fn build_tracer<C, R>(exporter: &Exporter<SharedClient<C>>, config: Config, runtime: &R, enable_live_metrics: bool) -> SdkTracer
+/// Builds the tracer provider that exports spans to Application Insights, and installs it as the global tracer provider.
+fn build_tracer_provider<C, R>(exporter: &Exporter<SharedClient<C>>, config: Config, runtime: &R, enable_live_metrics: bool) -> SdkTracerProvider
 where
     C: HttpClient + 'static,
     R: RuntimeChannel,
@@ -966,11 +984,10 @@ where
     }
 
     let tracer_provider = builder.build();
-    let tracer = tracer_provider.tracer_with_scope(InstrumentationScope::builder(env!("CARGO_PKG_NAME")).with_version(env!("CARGO_PKG_VERSION")).build());
 
-    opentelemetry::global::set_tracer_provider(tracer_provider);
+    opentelemetry::global::set_tracer_provider(tracer_provider.clone());
 
-    tracer
+    tracer_provider
 }
 
 /// Stacks the telemetry layer and the level filter on top of the given subscriber.
@@ -981,6 +998,52 @@ where
     let telemetry = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer));
 
     Dispatch::new(subscriber.with(telemetry).with(minimum_level))
+}
+
+/// Installs a panic hook that emits an `exception` event for every panic, then runs the previous hook.
+///
+/// The event goes to whichever subscriber is current on the panicking thread, so one hook serves every build.
+/// Installing it once per process keeps a second build from reporting each panic twice.
+fn install_panic_hook() {
+    static INSTALL: Once = Once::new();
+
+    INSTALL.call_once(|| {
+        let default_panic = panic::take_hook();
+
+        panic::set_hook(Box::new(move |p| {
+            let payload_string = format!("{:?}", p.payload().downcast_ref::<&str>());
+            let backtrace = Backtrace::force_capture().to_string();
+
+            tracing::event!(
+                name: "exception",
+                Level::ERROR,
+                ai.customEvent.name = "exception",
+                "exception.type" = "PANIC",
+                exception.message = payload_string,
+                exception.stacktrace = backtrace,
+                "exception"
+            );
+
+            default_panic(p);
+        }));
+    });
+}
+
+/// Joins the results of one operation run on every installed provider, naming the signals that failed.
+fn combine_results<const N: usize>(results: [(&str, Option<OTelSdkResult>); N]) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    let failures: Vec<String> = results
+        .into_iter()
+        .filter_map(|(signal, result)| match result {
+            Some(Err(error)) => Some(format!("{signal}: {error}")),
+            _ => None,
+        })
+        .collect();
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
 }
 
 /// Shares one HTTP client between the exporters of every signal.
@@ -1036,14 +1099,62 @@ impl<P, E> AppInsightsComplete<P, E> {
     ///     // ...
     ///     .layer(layer);
     /// ```
-    pub fn layer(self) -> AppInsightsLayer<P, E> {
+    pub fn layer(&self) -> AppInsightsLayer<P, E> {
         AppInsightsLayer {
             is_noop: self.is_noop,
-            field_mapper: self.field_mapper,
-            panic_mapper: self.panic_mapper,
-            success_filter: self.success_filter,
+            field_mapper: self.field_mapper.clone(),
+            panic_mapper: self.panic_mapper.clone(),
+            success_filter: self.success_filter.clone(),
             _phantom: std::marker::PhantomData,
         }
+    }
+
+    /// Sends every telemetry item that is waiting in a batch, and keeps exporting afterwards.
+    ///
+    /// This blocks the calling thread until the exporters finish, so it has the same caveats as [`AppInsightsComplete::shutdown`].
+    ///
+    /// ```
+    /// use axum_insights::AppInsights;
+    ///
+    /// let i = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .build_and_set_global_default()
+    ///     .unwrap();
+    ///
+    /// i.force_flush().unwrap();
+    /// ```
+    pub fn force_flush(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+        combine_results([("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::force_flush))])
+    }
+
+    /// Sends every telemetry item that is waiting in a batch, then shuts down every provider this library installed.
+    ///
+    /// Call it once, as the app exits, after the server has stopped taking requests: telemetry recorded afterwards is dropped,
+    /// and a second call returns an error.  Without it, whatever is still waiting in a batch when the process exits is lost.
+    ///
+    /// This blocks the calling thread until the exporters finish, and the exporters run on the runtime given to
+    /// [`AppInsights::with_runtime`].  With the default multi-threaded Tokio runtime, call it from `main` after the server
+    /// returns, or from [`tokio::task::spawn_blocking`].  Calling it from a task on a current-thread runtime deadlocks,
+    /// because the exporters cannot run while that one thread is blocked.
+    ///
+    /// ```
+    /// use axum_insights::AppInsights;
+    ///
+    /// let i = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .build_and_set_global_default()
+    ///     .unwrap();
+    ///
+    /// // ... serve the app ...
+    ///
+    /// i.shutdown().unwrap();
+    /// ```
+    ///
+    /// [`tokio::task::spawn_blocking`]: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
+    pub fn shutdown(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+        combine_results([("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::shutdown))])
     }
 }
 
@@ -1461,5 +1572,172 @@ mod tests {
         assert_eq!(response.status(), 200);
 
         assert!(receiver.try_recv().is_err());
+    }
+
+    // Export tests.
+    //
+    // These build a real exporter whose HTTP client keeps every envelope it is asked to send, then assert on those envelopes.
+    // Each test installs its subscriber for its own thread only, so the tests can run side by side.
+
+    const CONNECTION_STRING: &str = "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://ingest.example.com/;LiveEndpoint=https://live.example.com/";
+
+    /// An HTTP client that keeps the envelopes posted to `/v2/track`, and answers every request with an empty 200.
+    #[derive(Clone, Debug, Default)]
+    struct CapturingClient {
+        envelopes: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl CapturingClient {
+        /// The captured envelopes of one telemetry type, such as `Request` or `Message`.
+        fn items(&self, kind: &str) -> Vec<serde_json::Value> {
+            let name = format!("Microsoft.ApplicationInsights.{kind}");
+
+            self.envelopes.lock().unwrap().iter().filter(|envelope| envelope["name"] == name.as_str()).cloned().collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for CapturingClient {
+        async fn send_bytes(&self, request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Send + Sync>> {
+            if request.uri().path() == "/v2/track" {
+                let mut json = Vec::new();
+                std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(request.body().as_ref()), &mut json)?;
+
+                let envelopes: Vec<serde_json::Value> = serde_json::from_slice(&json)?;
+                self.envelopes.lock().unwrap().extend(envelopes);
+            }
+
+            Ok(Response::new(axum::body::Bytes::new()))
+        }
+    }
+
+    /// The builder every export test starts from: a real exporter that sends to the capturing client.
+    fn exporting(client: &CapturingClient) -> AppInsights<Ready, CapturingClient> {
+        AppInsights::default()
+            .with_connection_string(CONNECTION_STRING.to_owned())
+            .with_service_config("namespace", "name", "servername")
+            .with_client(client.clone())
+    }
+
+    /// Builds the telemetry, and installs its subscriber for the current thread until the guard drops.
+    fn install<C, R, U, P, E>(insights: AppInsights<Ready, C, R, U, P, E>) -> (tracing::subscriber::DefaultGuard, AppInsightsComplete<P, E>)
+    where
+        C: HttpClient + 'static,
+        R: RuntimeChannel,
+        U: tracing_subscriber::layer::SubscriberExt + for<'span> LookupSpan<'span> + Send + Sync + 'static,
+    {
+        let should_catch_panic = insights.should_catch_panic;
+
+        // Building the providers emits a few events of its own.  Keep them off the global subscriber that `test_integration` installs.
+        let (dispatch, complete) = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || insights.build()).unwrap();
+        let guard = tracing::dispatcher::set_default(&dispatch.unwrap());
+
+        if should_catch_panic {
+            install_panic_hook();
+        }
+
+        (guard, complete)
+    }
+
+    /// Sends one `GET` through the app, and returns the response status.
+    async fn get_status(app: &mut Router<()>, uri: &str) -> StatusCode {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+
+        <axum::Router as tower::ServiceExt<Request<Body>>>::ready(app).await.unwrap().call(request).await.unwrap().status()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_flushes_pending_items() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+        let mut app: Router<()> = Router::new().route("/page", get(|| async { "page" })).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+
+        // The span batch waits five seconds before it sends on its own, so only the shutdown can have sent this request by now.
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["name"], "GET /page");
+        assert_eq!(requests[0]["tags"]["ai.cloud.role"], "namespace.name");
+
+        // Everything is shut down now, so a second shutdown has nothing left to do.
+        assert!(telemetry.shutdown().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn force_flush_sends_pending_items_and_keeps_exporting() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+        let mut app: Router<()> = Router::new().route("/page", get(|| async { "page" })).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.force_flush().unwrap();
+        assert_eq!(client.items("Request").len(), 1);
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+        assert_eq!(client.items("Request").len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caught_panic_is_exported_as_an_exception() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true));
+        let mut app: Router<()> = Router::new().route("/boom", get(panicking_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/boom").await, StatusCode::INTERNAL_SERVER_ERROR);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["success"], false);
+        assert_eq!(requests[0]["data"]["baseData"]["responseCode"], "500");
+
+        let panics: Vec<_> = client
+            .items("Exception")
+            .into_iter()
+            .filter(|exception| exception["data"]["baseData"]["exceptions"][0]["typeName"] == "PANIC")
+            .collect();
+        assert_eq!(panics.len(), 1);
+        assert_eq!(panics[0]["tags"]["ai.operation.id"], requests[0]["tags"]["ai.operation.id"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_404_below_the_success_cutoff_is_not_an_error() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_success_filter(|status| status.as_u16() < 500));
+        let mut app: Router<()> = Router::new().route("/gone", get(|| async { StatusCode::NOT_FOUND })).layer(telemetry.layer());
+
+        // One 404 from a handler, and one from the router's fallback.
+        assert_eq!(get_status(&mut app, "/gone").await, StatusCode::NOT_FOUND);
+        assert_eq!(get_status(&mut app, "/nowhere").await, StatusCode::NOT_FOUND);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 2);
+
+        for request in &requests {
+            assert_eq!(request["data"]["baseData"]["success"], true);
+            assert_eq!(request["data"]["baseData"]["responseCode"], "404");
+        }
+
+        assert!(client.items("Exception").is_empty());
+    }
+
+    #[test]
+    fn the_panic_hook_reports_each_panic_once() {
+        install_panic_hook();
+        install_panic_hook();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer { sender });
+
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = std::panic::catch_unwind(|| panic!("boom"));
+        });
+
+        assert_eq!(receiver.try_iter().filter(|message| message == "event|exception").count(), 1);
     }
 }
