@@ -250,13 +250,13 @@ Application Insights shows them as the request's URL and client IP.
   included.  No route matches a request that reached the fallback, such as a link with a typo, a trailing slash, or an extra segment.
 * `with_url_mapper(url_mapper::path)` records the path without the query string.
 * `with_url_mapper(|parts| ...)` records whatever your function returns.
+* `with_client_address_header(None)` records no client IP.  `with_client_address_header(HeaderName::from_static("cf-connecting-ip"))` reads it from a header your proxy sets instead.
+  The header holds an IP address, or a comma-separated list whose first entry is the client, as `x-forwarded-for` does, and an entry may carry a port.  From an RFC 7239
+  `forwarded` header, the `for=` parameter of the first element is read.  Only an IP address is ever recorded: anything else, such as an empty header, records `unknown`.
 
 The route is only known once the router has matched the request, so add the layer with `Router::layer` after the routes, as in the example.  A layer that wraps the router
 from outside, such as a `tower::ServiceBuilder` around it, sees no route for any request: `route_template_or_unmatched` then records `<unmatched>` for every request, and
 `route_template` records every path.
-* `with_client_address_header(None)` records no client IP.  `with_client_address_header(HeaderName::from_static("cf-connecting-ip"))` reads it from a header your proxy sets instead.
-  The header holds an IP address, or a comma-separated list whose first entry is the client, as `x-forwarded-for` does, and an entry may carry a port.  From an RFC 7239
-  `forwarded` header, the `for=` parameter of the first element is read.  Only an IP address is ever recorded: anything else, such as an empty header, records `unknown`.
 
 Nothing else this library records carries the query string: the route (`http.route`) and the operation name hold the route template.  A few things can still carry private data, so check them too:
 
@@ -280,7 +280,7 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 ```
 
 With reqwest's `rustls-no-provider` feature instead, install a rustls crypto provider, such as `rustls::crypto::ring::default_provider().install_default()`, before
-`AppInsights::default()` builds the client.  ring needs a C compiler too, but no CMake.  Without a TLS backend, nothing is sent, since the exporter only sends over HTTPS.
+`AppInsights::default()` builds the client.  ring needs a C compiler too, but no CMake.  Without a TLS backend, nothing is sent, since Application Insights only accepts HTTPS.
 
 ## Upgrading from 0.6
 
