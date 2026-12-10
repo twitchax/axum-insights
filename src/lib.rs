@@ -1,12 +1,12 @@
 //! # axum-insights
-//! 
-//! An [Azure Application Insights](https://docs.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview) 
+//!
+//! An [Azure Application Insights](https://docs.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview)
 //! exporter for [axum](https://github.com/tokio-rs/axum) via [`tracing`](https://github.com/tokio-rs/tracing).
-//! 
+//!
 //! ## Example
-//! 
+//!
 //! The following example is a "complete" example, which means that it includes all of the optional features of this library.
-//! 
+//!
 //! ```
 //! use serde::{Serialize, Deserialize};
 //! use axum::Router;
@@ -15,26 +15,26 @@
 //! use tracing_subscriber::filter::LevelFilter;
 //! use std::collections::HashMap;
 //! use tracing::Instrument;
-//! 
+//!
 //! // Define some helper types for the example.
-//! 
+//!
 //! #[derive(Default, Serialize, Deserialize, Clone)]
 //! struct WebError {
 //!     message: String,
 //! }
-//! 
+//!
 //! impl AppInsightsError for WebError {
 //!     fn message(&self) -> Option<String> {
 //!         Some(self.message.clone())
 //!     }
-//! 
+//!
 //!     fn backtrace(&self) -> Option<String> {
 //!         None
 //!     }
 //! }
-//! 
+//!
 //! // Set up the exporter, and get the `tower::Service` layer.
-//! 
+//!
 //! let telemetry_layer = AppInsights::default()
 //!     // Accepts an optional connection string.  If None, then no telemetry is sent.
 //!     .with_connection_string(None)
@@ -75,20 +75,20 @@
 //!     .build_and_set_global_default()
 //!     .unwrap()
 //!     .layer();
-//! 
+//!
 //! // Add the layer to your app.
-//! 
+//!
 //! // You likely will not need to specify `Router<()>` in your implementation.  This is just for the example.
 //! let app: Router<()> = Router::new()
 //!     // ...
 //!     .layer(telemetry_layer);
-//! 
+//!
 //! // Then, in a handler, you would use the `tracing` macros to emit telemetry.
-//! 
+//!
 //! use axum::response::IntoResponse;
 //! use axum::Json;
 //! use tracing::{Level, instrument, debug, error, info, warn, event};
-//! 
+//!
 //! // Instrument async handlers to get method-specific tracing.
 //! #[instrument]
 //! async fn handler(Json(body): Json<String>) -> Result<impl IntoResponse, WebError> {
@@ -98,7 +98,7 @@
 //!     warn!("Warn message");
 //!     error!("Error message");
 //!     event!(name: "exception", Level::ERROR, exception.message = "error message");
-//! 
+//!
 //!     // Create new spans using the `tracing` macros.
 //!     let span = tracing::info_span!("DB Query");
 //!     
@@ -107,22 +107,26 @@
 //!     if body == "error" {
 //!         return Err(WebError { message: "Error".to_owned() });
 //!     }
-//! 
+//!
 //!     Ok(())
 //! }
-//! 
+//!
 //! async fn db_query() {
 //!     // ...
 //! }
 //! ```
-
 
 // Directives.
 
 #![warn(rustdoc::broken_intra_doc_links, rust_2018_idioms, clippy::all, missing_docs)]
 
 use std::{
-    backtrace::Backtrace, collections::HashMap, error::Error, panic::{self, AssertUnwindSafe}, sync::Arc, task::{Context, Poll}
+    backtrace::Backtrace,
+    collections::HashMap,
+    error::Error,
+    panic::{self, AssertUnwindSafe},
+    sync::Arc,
+    task::{Context, Poll},
 };
 
 use axum::{body::Body, extract::MatchedPath, response::Response, RequestPartsExt};
@@ -131,17 +135,20 @@ use http::StatusCode;
 use http_body_util::BodyExt;
 use hyper::Request;
 use opentelemetry::KeyValue;
-use opentelemetry_sdk::{runtime::{RuntimeChannel, Tokio}, trace::Config};
 use opentelemetry_application_insights::HttpClient;
+use opentelemetry_sdk::{
+    runtime::{RuntimeChannel, Tokio},
+    trace::Config,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use tower::{Layer, Service};
-use tracing::{Instrument, Span, Level};
+use tracing::{Instrument, Level, Span};
 use tracing_subscriber::{filter::LevelFilter, prelude::__tracing_subscriber_SubscriberExt, Registry};
 
 // Re-exports.
 
 /// Re-exports of the dependencies of this crate.
-/// 
+///
 /// Generally, you can use some of these modules to get at relevant types you may need.
 /// One big exception is proc-macros such as `#[instrument]`, which are not re-exported.
 /// In those cases, you will need to explicitly add a dependency for [`tracing`](https://github.com/tokio-rs/tracing).
@@ -159,28 +166,28 @@ pub mod exports {
 // Traits.
 
 /// A trait that extracts relevant information from a global error type.
-/// 
+///
 /// A type that implements this trait can be used as the `E` type parameter for [`AppInsights`].
 /// It is usually set via [`AppInsights::with_error_type`].
-/// 
+///
 /// ```
 /// use axum_insights::AppInsights;
 /// use axum_insights::AppInsightsError;
-/// 
+///
 /// struct WebError {
 ///     message: String,
 /// }
-/// 
+///
 /// impl AppInsightsError for WebError {
 ///     fn message(&self) -> Option<String> {
 ///         Some(self.message.clone())
 ///     }
-/// 
+///
 ///     fn backtrace(&self) -> Option<String> {
 ///         None
 ///     }
 /// }
-/// 
+///
 /// let telemetry_layer = AppInsights::default()
 ///     .with_connection_string(None)
 ///     .with_service_config("namespace", "name", "servername")
@@ -189,11 +196,11 @@ pub mod exports {
 ///     .unwrap()
 ///     .layer();
 /// ```
-/// 
+///
 /// If your handlers all return a type that implements this trait, then you can use the [`AppInsightsLayer`] to automatically
 /// instrument all of your handlers to extract some of the error information from your error type (only attempts the extraction
 /// for 400s and 500s).
-/// 
+///
 /// Implementing this trait allows the [`AppInsightsLayer`] to extract the error message and backtrace from your error type,
 /// and add that information to the resulting traces.
 pub trait AppInsightsError {
@@ -229,7 +236,7 @@ type OptionalFieldMapper = Option<Arc<dyn Fn(&http::request::Parts) -> HashMap<S
 type OptionalSuccessFilter = Option<Arc<dyn Fn(StatusCode) -> bool + Send + Sync + 'static>>;
 
 /// The complete [`AppInsights`] builder struct.
-/// 
+///
 /// This struct is returned from [`AppInsights::build_and_set_global_default`], and it is used to create the [`AppInsightsLayer`].
 pub struct AppInsightsComplete<P, E> {
     is_noop: bool,
@@ -240,7 +247,7 @@ pub struct AppInsightsComplete<P, E> {
 }
 
 /// The main telemetry struct.
-/// 
+///
 /// Refer to the top-level documentation for usage information.
 #[cfg(feature = "reqwest-client")]
 pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P = (), E = ()> {
@@ -285,7 +292,7 @@ impl Default for AppInsights<Base> {
 }
 
 /// The main telemetry struct.
-/// 
+///
 /// Refer to the top-level documentation for usage information.
 #[cfg(not(feature = "reqwest-client"))]
 pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = (), E = ()> {
@@ -331,14 +338,13 @@ impl Default for AppInsights<Base> {
 
 impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
     /// Sets the connection string to use for telemetry.
-    /// 
+    ///
     /// If this is not set, then no telemetry will be sent.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, WithConnectionString};
-    /// 
-    /// let i: AppInsights<WithConnectionString> = AppInsights::default()
-    ///     .with_connection_string(None);
+    ///
+    /// let i: AppInsights<WithConnectionString> = AppInsights::default().with_connection_string(None);
     /// ```
     pub fn with_connection_string(self, connection_string: impl Into<Option<String>>) -> AppInsights<WithConnectionString, C, R, U, P, E> {
         AppInsights {
@@ -363,22 +369,22 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
 
 impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
     /// Sets the service namespace and name.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername");
     /// ```
-    /// 
+    ///
     /// This is a convenience method for [`AppInsights::with_trace_config`].
     pub fn with_service_config(self, namespace: impl AsRef<str>, name: impl AsRef<str>, servername: impl AsRef<str>) -> AppInsights<Ready, C, R, U, P> {
         let config = Config::default().with_resource(opentelemetry_sdk::Resource::new(vec![
             KeyValue::new("service.namespace", namespace.as_ref().to_owned()),
             KeyValue::new("service.name", name.as_ref().to_owned()),
             // KeyValue::new("ai.cloud.roleInstance", server_name.clone()), // Azure-specific resource attribute
-            KeyValue::new("service.instance.id", servername.as_ref().to_owned()),  // General OpenTelemetry attribute
+            KeyValue::new("service.instance.id", servername.as_ref().to_owned()), // General OpenTelemetry attribute
         ]));
 
         AppInsights {
@@ -401,11 +407,11 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
     }
 
     /// Sets the trace config to use for telemetry.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     /// use opentelemetry_sdk::trace::Config;
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_trace_config(Config::default());
@@ -433,10 +439,10 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
 
 impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets the HTTP client to use for sending telemetry.  The default is reqwest async client.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -463,10 +469,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets whether or not live metrics should be collected.  The default is false.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -494,10 +500,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets the sample rate for telemetry.  The default is 1.0.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -524,11 +530,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets the minimum level for telemetry.  The default is INFO.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     /// use tracing_subscriber::filter::LevelFilter;
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -555,11 +561,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets the subscriber to use for telemetry.  The default is a new subscriber.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     /// use tracing_subscriber::Registry;
-    /// 
+    ///
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -586,11 +592,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets the runtime to use for the telemetry batch exporter.  The default is Tokio.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     /// use opentelemetry_sdk::runtime::Tokio;
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -620,10 +626,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets whether or not to catch panics, and emit a trace for them.  The default is false.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -650,13 +656,13 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets whether or not to make this telemetry layer a noop.  The default is false.
-    /// 
+    ///
     /// This is useful whenever you are running axum tests, as the global subscriber cannot be
     /// set in a multiple times.  Effectively, this causes the telemetry layer to be a no-op.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -683,11 +689,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets a function to extract extra fields from the request.  The default is no extra fields.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     /// use std::collections::HashMap;
-    /// 
+    ///
     /// let i: AppInsights<Ready> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -721,20 +727,18 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets a function to extract extra fields from a panic.  The default is a default error.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// 
+    ///
     /// struct WebError {
     ///     message: String,
     /// }
-    /// 
+    ///
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
-    ///     .with_panic_mapper(|panic| {
-    ///         (500, WebError { message: panic })
-    ///     });
+    ///     .with_panic_mapper(|panic| (500, WebError { message: panic }));
     /// ```
     pub fn with_panic_mapper<F, T>(self, panic_mapper: F) -> AppInsights<Ready, C, R, U, T, E>
     where
@@ -760,19 +764,22 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets a function to determine the success-iness of a status.  The default is (100 - 399 => true).
-    /// 
+    ///
     /// This allows you to fine-tune which statuses are considered successful, and which are not.  If you have
     /// lots of spurious 404s, for example, you can add that to the success statuses.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     /// use http::StatusCode;
-    /// 
+    ///
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
     ///     .with_success_filter(|status| {
-    ///         status.is_success() || status.is_redirection() || status.is_informational() || status == StatusCode::NOT_FOUND
+    ///         status.is_success()
+    ///             || status.is_redirection()
+    ///             || status.is_informational()
+    ///             || status == StatusCode::NOT_FOUND
     ///     });
     /// ```
     pub fn with_success_filter<F>(self, success_filter: F) -> AppInsights<Ready, C, R, U, P, E>
@@ -799,24 +806,24 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Sets the error type to use for telemetry.  The default is ().
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, AppInsightsError, Ready};
-    /// 
+    ///
     /// struct WebError {
     ///     message: String,
     /// }
-    /// 
+    ///
     /// impl AppInsightsError for WebError {
     ///     fn message(&self) -> Option<String> {
     ///         Some(self.message.clone())
     ///     }
-    /// 
+    ///
     ///     fn backtrace(&self) -> Option<String> {
     ///         None
     ///     }
     /// }
-    /// 
+    ///
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -843,17 +850,17 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     }
 
     /// Builds the telemetry layer, and sets it as the global default.
-    /// 
+    ///
     /// ```
     /// use axum_insights::{AppInsights, AppInsightsComplete};
-    /// 
+    ///
     /// let i: AppInsightsComplete<_, _> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
     ///     .build_and_set_global_default()
     ///     .unwrap();
     /// ```
-    /// 
+    ///
     /// The global default currently has to be set by this library.  If you want to use other subscribers,
     /// then you need to use [`AppInsights::with_subscriber`] to inject that subscriber, and then
     /// allow this call to set the global default.
@@ -861,7 +868,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     where
         C: HttpClient + 'static,
         R: RuntimeChannel,
-        U: tracing_subscriber::layer::SubscriberExt + for<'span> tracing_subscriber::registry::LookupSpan<'span>  + Send + Sync + 'static
+        U: tracing_subscriber::layer::SubscriberExt + for<'span> tracing_subscriber::registry::LookupSpan<'span> + Send + Sync + 'static,
     {
         if self.is_noop {
             return Ok(AppInsightsComplete {
@@ -892,7 +899,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 } else {
                     tracing::subscriber::set_global_default(subscriber.with(self.minimum_level))?;
                 }
-            },
+            }
             None => {
                 if let Some(connection_string) = self.connection_string {
                     let tracer = opentelemetry_application_insights::new_pipeline_from_connection_string(connection_string)?
@@ -908,7 +915,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 } else {
                     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(self.minimum_level))?;
                 }
-            },
+            }
         }
 
         if self.should_catch_panic {
@@ -944,19 +951,19 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
 impl<P, E> AppInsightsComplete<P, E> {
     /// Creates the telemetry layer.
-    /// 
+    ///
     /// ```
     /// use axum::Router;
     /// use axum_insights::{AppInsights, AppInsightsComplete};
-    /// 
+    ///
     /// let i: AppInsightsComplete<_, _> = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
     ///     .build_and_set_global_default()
     ///     .unwrap();
-    /// 
+    ///
     /// let layer = i.layer();
-    /// 
+    ///
     /// // You likely will not need to specify `Router<()>` in your implementation.  This is just for the example.
     /// let app: Router<()> = Router::new()
     ///     // ...
@@ -974,7 +981,7 @@ impl<P, E> AppInsightsComplete<P, E> {
 }
 
 /// The telemetry layer.
-/// 
+///
 /// This layer is created by [`AppInsightsComplete::layer`], and it can be used to instrument your [`axum::Router`].
 /// Generally, this type will not be used, other than to pass to [`axum::Router::layer`].
 #[derive(Clone)]
@@ -1002,7 +1009,7 @@ impl<S, P, E> Layer<S> for AppInsightsLayer<P, E> {
 }
 
 /// The telemetry middleware.
-/// 
+///
 /// This middleware is created by [`AppInsightsLayer::layer`], and it can be used to instrument your [`axum::Router`].
 /// Generally, this type will not be used at all, is it merely satisfies the requirement that [`Layer::Service`]
 /// is a [`Service`].
@@ -1106,18 +1113,17 @@ where
                         };
 
                         // Build a response for the error in the panic case.
-                        Ok(Response::builder()
-                            .status(status)
-                            .header("content-type", "application/json")
-                            .body(Body::from(error_string))
-                            .unwrap())
+                        Ok(Response::builder().status(status).header("content-type", "application/json").body(Body::from(error_string)).unwrap())
                     }
                 }?;
 
                 // Get the response status information, and determine success.
                 let status = response.status();
 
-                let is_success = success_filter.as_ref().map(|f| f(status)).unwrap_or_else(|| status.is_success() || status.is_redirection() || status.is_informational());
+                let is_success = success_filter
+                    .as_ref()
+                    .map(|f| f(status))
+                    .unwrap_or_else(|| status.is_success() || status.is_redirection() || status.is_informational());
 
                 // Get the span information about the response.
                 let (response, otel_status, otel_status_message) = if is_success {
@@ -1177,7 +1183,7 @@ where
 // Non-reqwest noop-client.
 
 /// A no-op client for use when the `reqwest-client` feature is not enabled.
-/// 
+///
 /// Usually, this means that the user should have their own client, and they should use the
 /// [`AppInsights::with_client`] method to inject it.
 #[cfg(not(feature = "reqwest-client"))]
@@ -1198,10 +1204,10 @@ impl HttpClient for NoopClient {
 mod tests {
     use std::sync::mpsc::Sender;
 
-    use axum::{Router, routing::get, response::IntoResponse};
+    use axum::{response::IntoResponse, routing::get, Router};
     use http::StatusCode;
     use serde::Deserialize;
-    use tracing::{Subscriber, span};
+    use tracing::{span, Subscriber};
     use tracing_subscriber::Layer;
 
     use super::*;
@@ -1237,7 +1243,7 @@ mod tests {
 
     impl<S> Layer<S> for TestSubscriberLayer
     where
-        S: Subscriber
+        S: Subscriber,
     {
         fn on_new_span(&self, attrs: &span::Attributes<'_>, _id: &span::Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
             self.sender.send(format!("new|{}", attrs.metadata().name())).unwrap();
@@ -1259,9 +1265,7 @@ mod tests {
     #[tokio::test]
     async fn test_integration() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer {
-            sender: sender.clone(),
-        });
+        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer { sender: sender.clone() });
 
         let i = AppInsights::default()
             .with_connection_string(None)
@@ -1277,12 +1281,8 @@ mod tests {
                 map.insert("extra_field".to_owned(), "extra_value".to_owned());
                 map
             })
-            .with_panic_mapper(|panic| {
-                (500, WebError { status: 500, message: panic })
-            })
-            .with_success_filter(|status| {
-                status.is_success() || status.is_redirection() || status.is_informational() || status == StatusCode::NOT_FOUND
-            })
+            .with_panic_mapper(|panic| (500, WebError { status: 500, message: panic }))
+            .with_success_filter(|status| status.is_success() || status.is_redirection() || status.is_informational() || status == StatusCode::NOT_FOUND)
             .with_error_type::<WebError>()
             .build_and_set_global_default()
             .unwrap();
@@ -1341,7 +1341,10 @@ mod tests {
         assert!(receiver.recv().unwrap().starts_with("event|exception"));
         assert!(receiver.recv().unwrap().starts_with("record|Record { values: ValueSet { http.response.status_code: 429"));
         assert!(receiver.recv().unwrap().starts_with("record|Record { values: ValueSet { otel.status_code: \"ERROR\""));
-        assert!(receiver.recv().unwrap().starts_with("record|Record { values: ValueSet { otel.status_message: \"{\\n  \\\"status\\\": 429,\\n  \\\"message\\\": \\\"foo\\\"\\n}\""));
+        assert!(receiver
+            .recv()
+            .unwrap()
+            .starts_with("record|Record { values: ValueSet { otel.status_message: \"{\\n  \\\"status\\\": 429,\\n  \\\"message\\\": \\\"foo\\\"\\n}\""));
         assert_eq!("close", receiver.recv().unwrap());
 
         // Panic.
@@ -1355,16 +1358,17 @@ mod tests {
         assert!(receiver.recv().unwrap().starts_with("event|exception"));
         assert!(receiver.recv().unwrap().starts_with("record|Record { values: ValueSet { http.response.status_code: 500"));
         assert!(receiver.recv().unwrap().starts_with("record|Record { values: ValueSet { otel.status_code: \"ERROR\""));
-        assert!(receiver.recv().unwrap().starts_with("record|Record { values: ValueSet { otel.status_message: \"{\\n  \\\"status\\\": 500,\\n  \\\"message\\\": \\\"Some(\\\\\\\"panic\\\\\\\")\\\"\\n}\""));
+        assert!(receiver
+            .recv()
+            .unwrap()
+            .starts_with("record|Record { values: ValueSet { otel.status_message: \"{\\n  \\\"status\\\": 500,\\n  \\\"message\\\": \\\"Some(\\\\\\\"panic\\\\\\\")\\\"\\n}\""));
         assert_eq!("close", receiver.recv().unwrap());
     }
 
     #[tokio::test]
     async fn test_noop() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer {
-            sender: sender.clone(),
-        });
+        let subscriber = tracing_subscriber::registry().with(TestSubscriberLayer { sender: sender.clone() });
 
         let i = AppInsights::default()
             .with_connection_string(None)
@@ -1376,9 +1380,7 @@ mod tests {
 
         let layer = i.layer();
 
-        let mut app: Router<()> = Router::new()
-            .route("/succeed1", get(|| async { Response::new(Body::empty()) }))
-            .layer(layer);
+        let mut app: Router<()> = Router::new().route("/succeed1", get(|| async { Response::new(Body::empty()) })).layer(layer);
 
         // Regular success.
 
