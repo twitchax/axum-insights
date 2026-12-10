@@ -16,6 +16,7 @@
 //! use axum_insights::url_mapper;
 //! use tracing_subscriber::filter::LevelFilter;
 //! use std::collections::HashMap;
+//! use std::time::Duration;
 //! use tracing::Instrument;
 //!
 //! // Define some helper types for the example.
@@ -50,6 +51,8 @@
 //!     .with_logs(true)
 //!     // Sets whether or not to install a global meter provider for `opentelemetry::global::meter`.  Default is false.
 //!     .with_metrics(true)
+//!     // Sets the most time `shutdown` and `force_flush` wait for the exporters, across every signal.  Default is 3 seconds.
+//!     .with_shutdown_timeout(Duration::from_secs(3))
 //!     // Sets the sample rate for telemetry.  Default is 1.0.
 //!     .with_sample_rate(1.0)
 //!     // Sets the minimum level for telemetry.  Default is INFO.
@@ -146,7 +149,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{Arc, Once},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{body::Body, extract::MatchedPath, response::Response, RequestPartsExt};
@@ -301,6 +304,13 @@ type OptionalFieldMapper = Option<Arc<dyn Fn(&http::request::Parts) -> HashMap<S
 type OptionalSuccessFilter = Option<Arc<dyn Fn(StatusCode) -> bool + Send + Sync + 'static>>;
 type OptionalUrlMapper = Option<Arc<dyn Fn(&http::request::Parts) -> String + Send + Sync + 'static>>;
 
+/// One signal's provider operation, such as shutting down the logger provider, given the time it may take.
+type ProviderOperation = (&'static str, Box<dyn FnOnce(Duration) -> OTelSdkResult + Send + 'static>);
+
+/// How long [`AppInsightsComplete::shutdown`] and [`AppInsightsComplete::force_flush`] wait for the exporters, unless
+/// [`AppInsights::with_shutdown_timeout`] says otherwise.
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The complete [`AppInsights`] builder struct.
 ///
 /// This struct is returned from [`AppInsights::build_and_set_global_default`], and it is used to create the [`AppInsightsLayer`].
@@ -315,6 +325,7 @@ pub struct AppInsightsComplete<P, E> {
     tracer_provider: Option<SdkTracerProvider>,
     logger_provider: Option<SdkLoggerProvider>,
     meter_provider: Option<SdkMeterProvider>,
+    shutdown_timeout: Duration,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -329,6 +340,7 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     enable_live_metrics: bool,
     enable_logs: bool,
     enable_metrics: bool,
+    shutdown_timeout: Duration,
     client_address_header: Option<HeaderName>,
     url_mapper: OptionalUrlMapper,
     sample_rate: f64,
@@ -354,6 +366,7 @@ impl Default for AppInsights<Base> {
             enable_live_metrics: false,
             enable_logs: false,
             enable_metrics: false,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             client_address_header: Some(HeaderName::from_static("x-forwarded-for")),
             url_mapper: None,
             sample_rate: 1.0,
@@ -382,6 +395,7 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     enable_live_metrics: bool,
     enable_logs: bool,
     enable_metrics: bool,
+    shutdown_timeout: Duration,
     client_address_header: Option<HeaderName>,
     url_mapper: OptionalUrlMapper,
     sample_rate: f64,
@@ -407,6 +421,7 @@ impl Default for AppInsights<Base> {
             enable_live_metrics: false,
             enable_logs: false,
             enable_metrics: false,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             client_address_header: Some(HeaderName::from_static("x-forwarded-for")),
             url_mapper: None,
             sample_rate: 1.0,
@@ -442,6 +457,7 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -491,6 +507,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -525,6 +542,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -564,6 +582,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -599,6 +618,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: should_collect_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -656,6 +676,27 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         }
     }
 
+    /// Sets the most time [`AppInsightsComplete::shutdown`] and [`AppInsightsComplete::force_flush`] wait for the exporters,
+    /// across every signal.  The default is 3 seconds.
+    ///
+    /// The signals flush at the same time, and the call returns once they finish or this time runs out, whichever comes first,
+    /// even if Application Insights never answers.  Pick a time that fits inside the time your host gives the process to stop
+    /// (often 5 to 10 seconds), less the time the server takes to finish its requests.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use axum_insights::{AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_shutdown_timeout(Duration::from_secs(5));
+    /// ```
+    pub fn with_shutdown_timeout(self, shutdown_timeout: Duration) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights { shutdown_timeout, ..self }
+    }
+
     /// Sets the sample rate for telemetry.  The default is 1.0.
     ///
     /// ```
@@ -674,6 +715,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate,
@@ -709,6 +751,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -744,6 +787,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -782,6 +826,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -816,6 +861,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -853,6 +899,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -895,6 +942,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -936,6 +984,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -982,6 +1031,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -1087,6 +1137,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
             enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
@@ -1161,6 +1212,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                     tracer_provider: None,
                     logger_provider: None,
                     meter_provider: None,
+                    shutdown_timeout: self.shutdown_timeout,
                     _phantom: std::marker::PhantomData,
                 },
             ));
@@ -1202,6 +1254,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 tracer_provider,
                 logger_provider,
                 meter_provider,
+                shutdown_timeout: self.shutdown_timeout,
                 _phantom: std::marker::PhantomData,
             },
         ))
@@ -1358,13 +1411,46 @@ fn install_panic_hook() {
     });
 }
 
-/// Joins the results of one operation run on every installed provider, naming the signals that failed.
-fn combine_results<const N: usize>(results: [(&str, Option<OTelSdkResult>); N]) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let failures: Vec<String> = results
+/// Runs every operation at once, waits for them until the timeout runs out, and names the signals that failed or did not finish.
+///
+/// Each operation runs on its own thread.  The SDK's async-runtime processors block until their export finishes, whatever
+/// timeout they are given, so only the caller's own deadline keeps an unreachable endpoint from holding it up.  An operation
+/// still running at the deadline is left to finish in the background.
+fn run_with_timeout(operations: Vec<ProviderOperation>, timeout: Duration) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    let deadline = Instant::now() + timeout;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut outcomes: Vec<(&str, Option<Result<(), String>>)> = Vec::with_capacity(operations.len());
+
+    for (index, (signal, operation)) in operations.into_iter().enumerate() {
+        let sender = sender.clone();
+        let spawned = std::thread::Builder::new().name(format!("axum-insights-{signal}")).spawn(move || {
+            let _ = sender.send((index, operation(timeout)));
+        });
+
+        outcomes.push((signal, spawned.err().map(|error| Err(format!("could not start a thread: {error}")))));
+    }
+
+    drop(sender);
+
+    let mut waiting = outcomes.iter().filter(|(_, outcome)| outcome.is_none()).count();
+
+    while waiting > 0 {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((index, result)) => {
+                outcomes[index].1 = Some(result.map_err(|error| error.to_string()));
+                waiting -= 1;
+            }
+            // Either the deadline passed, or every remaining thread stopped without a result.
+            Err(_) => break,
+        }
+    }
+
+    let failures: Vec<String> = outcomes
         .into_iter()
-        .filter_map(|(signal, result)| match result {
+        .filter_map(|(signal, outcome)| match outcome {
+            Some(Ok(())) => None,
             Some(Err(error)) => Some(format!("{signal}: {error}")),
-            _ => None,
+            None => Some(format!("{signal}: did not finish within {timeout:?}")),
         })
         .collect();
 
@@ -1442,7 +1528,8 @@ impl<P, E> AppInsightsComplete<P, E> {
 
     /// Sends every telemetry item that is waiting in a batch, and keeps exporting afterwards.
     ///
-    /// This blocks the calling thread until the exporters finish, so it has the same caveats as [`AppInsightsComplete::shutdown`].
+    /// Like [`AppInsightsComplete::shutdown`], this blocks the calling thread until the exporters finish, or until the shutdown
+    /// timeout runs out, and it returns an error naming the signals that did not finish in time.
     ///
     /// ```
     /// use axum_insights::AppInsights;
@@ -1456,11 +1543,7 @@ impl<P, E> AppInsightsComplete<P, E> {
     /// i.force_flush().unwrap();
     /// ```
     pub fn force_flush(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        combine_results([
-            ("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::force_flush)),
-            ("logs", self.logger_provider.as_ref().map(SdkLoggerProvider::force_flush)),
-            ("metrics", self.meter_provider.as_ref().map(SdkMeterProvider::force_flush)),
-        ])
+        self.run_on_every_provider(|provider, _| provider.force_flush(), |provider, _| provider.force_flush(), |provider, _| provider.force_flush())
     }
 
     /// Sends every telemetry item that is waiting in a batch, then shuts down every provider this library installed.
@@ -1468,10 +1551,15 @@ impl<P, E> AppInsightsComplete<P, E> {
     /// Call it once, as the app exits, after the server has stopped taking requests: telemetry recorded afterwards is dropped,
     /// and a second call returns an error.  Without it, whatever is still waiting in a batch when the process exits is lost.
     ///
-    /// This blocks the calling thread until the exporters finish, and the exporters run on the runtime given to
-    /// [`AppInsights::with_runtime`].  With the default multi-threaded Tokio runtime, call it from `main` after the server
-    /// returns, or from [`tokio::task::spawn_blocking`].  Calling it from a task on a current-thread runtime deadlocks,
-    /// because the exporters cannot run while that one thread is blocked.
+    /// This blocks the calling thread until the exporters finish, or until the shutdown timeout runs out (3 seconds by default,
+    /// see [`AppInsights::with_shutdown_timeout`]), whichever comes first, so a stop never waits on an Application Insights
+    /// that cannot be reached.  When the time runs out, it returns an error naming the signals that did not finish, and those
+    /// keep trying in the background until the process exits.
+    ///
+    /// The exporters run on the runtime given to [`AppInsights::with_runtime`].  With the default multi-threaded Tokio runtime,
+    /// call it from `main` after the server returns, or from [`tokio::task::spawn_blocking`].  Called from a task on a
+    /// current-thread runtime, it sends nothing, because the exporters cannot run while that one thread waits, and it returns
+    /// an error once the timeout runs out.
     ///
     /// ```
     /// use axum_insights::AppInsights;
@@ -1489,11 +1577,35 @@ impl<P, E> AppInsightsComplete<P, E> {
     ///
     /// [`tokio::task::spawn_blocking`]: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
     pub fn shutdown(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        combine_results([
-            ("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::shutdown)),
-            ("logs", self.logger_provider.as_ref().map(SdkLoggerProvider::shutdown)),
-            ("metrics", self.meter_provider.as_ref().map(SdkMeterProvider::shutdown)),
-        ])
+        self.run_on_every_provider(
+            SdkTracerProvider::shutdown_with_timeout,
+            SdkLoggerProvider::shutdown_with_timeout,
+            SdkMeterProvider::shutdown_with_timeout,
+        )
+    }
+
+    /// Runs one operation on every installed provider, within the shutdown timeout.
+    fn run_on_every_provider(
+        &self,
+        traces: fn(&SdkTracerProvider, Duration) -> OTelSdkResult,
+        logs: fn(&SdkLoggerProvider, Duration) -> OTelSdkResult,
+        metrics: fn(&SdkMeterProvider, Duration) -> OTelSdkResult,
+    ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+        let mut operations: Vec<ProviderOperation> = Vec::with_capacity(3);
+
+        if let Some(provider) = self.tracer_provider.clone() {
+            operations.push(("traces", Box::new(move |timeout| traces(&provider, timeout))));
+        }
+
+        if let Some(provider) = self.logger_provider.clone() {
+            operations.push(("logs", Box::new(move |timeout| logs(&provider, timeout))));
+        }
+
+        if let Some(provider) = self.meter_provider.clone() {
+            operations.push(("metrics", Box::new(move |timeout| metrics(&provider, timeout))));
+        }
+
+        run_with_timeout(operations, self.shutdown_timeout)
     }
 }
 
@@ -2205,6 +2317,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_metrics_a_recorded_counter_is_exported() {
+        let _global_meter_provider = lock_global_meter_provider();
         let client = CapturingClient::default();
         let (_guard, telemetry) = install(exporting(&client).with_metrics(true));
 
@@ -2378,5 +2491,80 @@ mod tests {
         assert_eq!(messages[0]["tags"]["ai.operation.id"], requests[0]["tags"]["ai.operation.id"]);
 
         assert_never_sent(&client, &["abc123", "next", "203.0.113.7", "198.51.100.1", "192.0.2.9"]);
+    }
+
+    /// Serializes the tests that install a global meter provider, so one test's counter never lands in another test's provider.
+    fn lock_global_meter_provider() -> std::sync::MutexGuard<'static, ()> {
+        static GLOBAL_METER_PROVIDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        GLOBAL_METER_PROVIDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An HTTP client that never answers, like an Application Insights that cannot be reached.
+    #[derive(Debug)]
+    struct SilentClient;
+
+    #[async_trait::async_trait]
+    impl HttpClient for SilentClient {
+        async fn send_bytes(&self, _request: Request<axum::body::Bytes>) -> Result<Response<axum::body::Bytes>, Box<dyn Error + Send + Sync>> {
+            std::future::pending().await
+        }
+    }
+
+    /// Builds telemetry for every signal that sends to a silent endpoint, and leaves a span, a log, and a metric waiting.
+    fn waiting_on_a_silent_endpoint(shutdown_timeout: Duration) -> (tracing::subscriber::DefaultGuard, AppInsightsComplete<(), ()>) {
+        let insights = AppInsights::default()
+            .with_connection_string(CONNECTION_STRING.to_owned())
+            .with_service_config("namespace", "name", "servername")
+            .with_client(SilentClient)
+            .with_logs(true)
+            .with_metrics(true)
+            .with_shutdown_timeout(shutdown_timeout);
+        let (guard, telemetry) = install(insights);
+
+        tracing::info_span!("job").in_scope(|| tracing::info!("working"));
+        opentelemetry::global::meter("tests").u64_counter("jobs").build().add(1, &[]);
+
+        (guard, telemetry)
+    }
+
+    /// Asserts that the call gave up at the timeout, and named every signal it gave up on.
+    fn assert_gave_up_at_the_timeout(result: Result<(), Box<dyn Error + Send + Sync>>, elapsed: Duration) {
+        assert!(elapsed >= Duration::from_millis(500), "returned before the timeout, after {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1000), "blocked past the timeout, for {elapsed:?}");
+
+        let error = result.unwrap_err().to_string();
+        for signal in ["traces", "logs", "metrics"] {
+            assert!(error.contains(&format!("{signal}: did not finish within 500ms")), "{error}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_gives_up_at_its_timeout_when_ingestion_never_answers() {
+        let _global_meter_provider = lock_global_meter_provider();
+        let (_guard, telemetry) = waiting_on_a_silent_endpoint(Duration::from_millis(500));
+
+        let started = Instant::now();
+        let result = telemetry.shutdown();
+
+        assert_gave_up_at_the_timeout(result, started.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn force_flush_gives_up_at_its_timeout_when_ingestion_never_answers() {
+        let _global_meter_provider = lock_global_meter_provider();
+        let (_guard, telemetry) = waiting_on_a_silent_endpoint(Duration::from_millis(500));
+
+        let started = Instant::now();
+        let result = telemetry.force_flush();
+
+        assert_gave_up_at_the_timeout(result, started.elapsed());
+    }
+
+    #[test]
+    fn the_shutdown_timeout_defaults_to_three_seconds() {
+        let insights: AppInsights<Ready> = AppInsights::default().with_connection_string(None).with_service_config("namespace", "name", "servername");
+
+        assert_eq!(insights.shutdown_timeout, Duration::from_secs(3));
     }
 }

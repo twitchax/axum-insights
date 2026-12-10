@@ -29,6 +29,7 @@ use axum_insights::AppInsightsError;
 use axum_insights::url_mapper;
 use tracing_subscriber::filter::LevelFilter;
 use std::collections::HashMap;
+use std::time::Duration;
 use tracing::Instrument;
 
 // Define some helper types for the example.
@@ -63,6 +64,8 @@ let telemetry = AppInsights::default()
     .with_logs(true)
     // Sets whether or not to install a global meter provider for `opentelemetry::global::meter`.  Default is false.
     .with_metrics(true)
+    // Sets the most time `shutdown` and `force_flush` wait for the exporters, across every signal.  Default is 3 seconds.
+    .with_shutdown_timeout(Duration::from_secs(3))
     // Sets the sample rate for telemetry.  Default is 1.0.
     .with_sample_rate(1.0)
     // Sets the minimum level for telemetry.  Default is INFO.
@@ -179,6 +182,7 @@ The new options keep the 0.6 behavior until you turn them on.
 * **Metrics are off.**  Turning them on installs a global meter provider, which is a process-wide side effect a library shouldn't take on unasked.
 * **The URL is the full URI.**  Only the app knows which of its URLs carry something private, so it picks the mapper.
 * **The client address comes from `x-forwarded-for`.**  The right header depends on what sits in front of the app.
+* **Shutdown waits at most 3 seconds.**  That leaves room inside the 5 to 10 seconds hosts commonly give a process to stop.
 
 ## Shutdown
 
@@ -186,9 +190,12 @@ The new options keep the 0.6 behavior until you turn them on.
 It sends what is still waiting in a batch (spans wait up to 5 seconds, logs 1 second, and metrics a minute), then shuts down every provider this library installed.
 Without it, whatever is still waiting when the process exits is lost.  `force_flush` sends what is waiting, and keeps exporting afterwards.
 
-Both block the calling thread while the exporters run on the async runtime.  Call them from `main` after the server returns, as below, or from `tokio::task::spawn_blocking`.
-Calling them from a task on a current-thread runtime deadlocks, because the exporters cannot run while that one thread is blocked.
-If Application Insights cannot be reached, each signal waits up to its 30 second export timeout.
+Both block the calling thread while the exporters run on the async runtime, but never longer than the shutdown timeout: 3 seconds by default, set with `with_shutdown_timeout`.
+The signals flush at the same time, and if Application Insights doesn't answer in time, the call returns an error naming the signals that didn't finish.
+Pick a timeout that fits inside the time your host gives the process to stop, less the time the server takes to finish its requests.
+
+Call them from `main` after the server returns, as below, or from `tokio::task::spawn_blocking`.
+Called from a task on a current-thread runtime, they send nothing, because the exporters cannot run while that one thread waits.
 
 ```rust
 use axum::{routing::get, Router};
