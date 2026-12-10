@@ -145,6 +145,7 @@ use opentelemetry_application_insights::{Exporter, HttpClient, LiveMetricsSpanPr
 use opentelemetry_sdk::{
     error::OTelSdkResult,
     logs::{log_processor_with_async_runtime::BatchLogProcessor, SdkLoggerProvider},
+    metrics::{periodic_reader_with_async_runtime::PeriodicReader, SdkMeterProvider},
     runtime::{RuntimeChannel, Tokio},
     trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider, SpanData, SpanEvents, SpanProcessor},
     Resource,
@@ -260,6 +261,7 @@ pub struct AppInsightsComplete<P, E> {
     success_filter: OptionalSuccessFilter,
     tracer_provider: Option<SdkTracerProvider>,
     logger_provider: Option<SdkLoggerProvider>,
+    meter_provider: Option<SdkMeterProvider>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -273,6 +275,7 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     client: C,
     enable_live_metrics: bool,
     enable_logs: bool,
+    enable_metrics: bool,
     sample_rate: f64,
     batch_runtime: R,
     minimum_level: LevelFilter,
@@ -295,6 +298,7 @@ impl Default for AppInsights<Base> {
             client: reqwest::Client::new(),
             enable_live_metrics: false,
             enable_logs: false,
+            enable_metrics: false,
             sample_rate: 1.0,
             batch_runtime: Tokio,
             minimum_level: LevelFilter::INFO,
@@ -320,6 +324,7 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     client: C,
     enable_live_metrics: bool,
     enable_logs: bool,
+    enable_metrics: bool,
     sample_rate: f64,
     batch_runtime: R,
     minimum_level: LevelFilter,
@@ -342,6 +347,7 @@ impl Default for AppInsights<Base> {
             client: NoopClient,
             enable_live_metrics: false,
             enable_logs: false,
+            enable_metrics: false,
             sample_rate: 1.0,
             batch_runtime: Tokio,
             minimum_level: LevelFilter::INFO,
@@ -374,6 +380,7 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -420,6 +427,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -451,6 +459,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -487,6 +496,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -519,6 +529,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: should_collect_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -554,6 +565,26 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         AppInsights { enable_logs: should_export_logs, ..self }
     }
 
+    /// Sets whether or not to install a global meter provider that exports to Application Insights.  The default is false.
+    ///
+    /// With metrics on, the app can record its own metrics through [`opentelemetry::global::meter`], and they are exported
+    /// as Application Insights metrics (`customMetrics`) once a minute, or at the interval in `OTEL_METRIC_EXPORT_INTERVAL`.
+    ///
+    /// ```
+    /// use axum_insights::{AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_metrics(true);
+    /// ```
+    pub fn with_metrics(self, should_export_metrics: bool) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights {
+            enable_metrics: should_export_metrics,
+            ..self
+        }
+    }
+
     /// Sets the sample rate for telemetry.  The default is 1.0.
     ///
     /// ```
@@ -571,6 +602,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -603,6 +635,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level,
@@ -635,6 +668,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -670,6 +704,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: runtime,
             minimum_level: self.minimum_level,
@@ -701,6 +736,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -735,6 +771,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -774,6 +811,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -812,6 +850,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -855,6 +894,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -900,6 +940,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
             enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -969,22 +1010,24 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                     success_filter: None,
                     tracer_provider: None,
                     logger_provider: None,
+                    meter_provider: None,
                     _phantom: std::marker::PhantomData,
                 },
             ));
         }
 
-        let (tracer_provider, logger_provider) = match self.connection_string {
+        let (tracer_provider, logger_provider, meter_provider) = match self.connection_string {
             Some(connection_string) => {
                 let exporter = Exporter::new_from_connection_string(connection_string, SharedClient(Arc::new(self.client)))?.with_sample_rate(self.sample_rate);
                 let resource = self.config.resource.clone().into_owned();
 
                 let tracer_provider = build_tracer_provider(&exporter, self.config, &self.batch_runtime, self.enable_live_metrics, self.enable_logs);
-                let logger_provider = self.enable_logs.then(|| build_logger_provider(&exporter, resource, &self.batch_runtime));
+                let logger_provider = self.enable_logs.then(|| build_logger_provider(&exporter, resource.clone(), &self.batch_runtime));
+                let meter_provider = self.enable_metrics.then(|| build_meter_provider(&exporter, resource, &self.batch_runtime));
 
-                (Some(tracer_provider), logger_provider)
+                (Some(tracer_provider), logger_provider, meter_provider)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
 
         let tracer = tracer_provider
@@ -1006,6 +1049,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 success_filter: self.success_filter,
                 tracer_provider,
                 logger_provider,
+                meter_provider,
                 _phantom: std::marker::PhantomData,
             },
         ))
@@ -1064,6 +1108,22 @@ where
         .with_resource(resource)
         .with_log_processor(BatchLogProcessor::builder(exporter.clone(), runtime.clone()).build())
         .build()
+}
+
+/// Builds the meter provider that exports the app's metrics to Application Insights, and installs it as the global meter provider.
+fn build_meter_provider<C, R>(exporter: &Exporter<SharedClient<C>>, resource: Resource, runtime: &R) -> SdkMeterProvider
+where
+    C: HttpClient + 'static,
+    R: RuntimeChannel,
+{
+    let meter_provider = SdkMeterProvider::builder()
+        .with_resource(resource)
+        .with_reader(PeriodicReader::builder(exporter.clone(), runtime.clone()).build())
+        .build();
+
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+
+    meter_provider
 }
 
 /// Stacks the span layer, the logs layer, and the level filter on top of the given subscriber.
@@ -1245,6 +1305,7 @@ impl<P, E> AppInsightsComplete<P, E> {
         combine_results([
             ("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::force_flush)),
             ("logs", self.logger_provider.as_ref().map(SdkLoggerProvider::force_flush)),
+            ("metrics", self.meter_provider.as_ref().map(SdkMeterProvider::force_flush)),
         ])
     }
 
@@ -1277,6 +1338,7 @@ impl<P, E> AppInsightsComplete<P, E> {
         combine_results([
             ("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::shutdown)),
             ("logs", self.logger_provider.as_ref().map(SdkLoggerProvider::shutdown)),
+            ("metrics", self.meter_provider.as_ref().map(SdkMeterProvider::shutdown)),
         ])
     }
 }
@@ -1968,5 +2030,26 @@ mod tests {
         });
 
         assert_eq!(receiver.try_iter().filter(|message| message == "event|exception").count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_metrics_a_recorded_counter_is_exported() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_metrics(true));
+
+        let counter = opentelemetry::global::meter("tests").u64_counter("invites_sent").build();
+        counter.add(2, &[KeyValue::new("channel", "email")]);
+        counter.add(3, &[KeyValue::new("channel", "email")]);
+        telemetry.shutdown().unwrap();
+
+        let metrics: Vec<_> = client
+            .items("Metric")
+            .into_iter()
+            .filter(|item| item["data"]["baseData"]["metrics"][0]["name"] == "invites_sent")
+            .collect();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0]["data"]["baseData"]["metrics"][0]["value"], 5.0);
+        assert_eq!(metrics[0]["data"]["baseData"]["properties"]["channel"], "email");
+        assert_eq!(metrics[0]["tags"]["ai.cloud.role"], "namespace.name");
     }
 }
