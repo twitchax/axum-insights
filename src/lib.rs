@@ -146,6 +146,7 @@ use std::{
     collections::HashMap,
     error::Error,
     future::Future,
+    net::{IpAddr, SocketAddr},
     panic::{self, AssertUnwindSafe},
     sync::{mpsc::RecvTimeoutError, Arc, Once},
     task::{Context, Poll},
@@ -1120,8 +1121,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets the request header that each request's `client.address`, the client IP Application Insights shows for it, is read from.
     /// The default is `x-forwarded-for`.
     ///
-    /// The first comma-separated entry of the header is recorded, and a request without the header records `unknown`.  Behind a
-    /// proxy that sets its own header, such as `cf-connecting-ip`, name that header.  Pass `None` to record no client address at all.
+    /// The header holds an IP address, or a comma-separated list of them whose first entry is the client, as `x-forwarded-for`
+    /// does, and an entry may carry a port.  From the RFC 7239 `forwarded` header, the `for=` parameter of the first element is
+    /// read.  Only an IP address is ever recorded: a request without the header, or whose first entry is empty or holds anything
+    /// but an IP address, records `unknown`.  Behind a proxy that sets its own header, such as `cf-connecting-ip`, name that
+    /// header.  Pass `None` to record no client address at all.
     ///
     /// ```
     /// use axum::http::HeaderName;
@@ -1827,9 +1831,12 @@ where
         // Get all of the basic request information.
         let method = request.method().to_string();
         let client_address = self.client_address_header.as_ref().map(|header| {
-            let value = request.headers().get(header).and_then(|v| v.to_str().ok()).unwrap_or("unknown");
-
-            value.split(',').next().unwrap_or(value).trim().to_owned()
+            request
+                .headers()
+                .get(header)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| client_address(header, value))
+                .map_or_else(|| "unknown".to_owned(), |address| address.to_string())
         });
 
         // Spit the request into parts, and extract the url, the route, and any extra fields.
@@ -1961,6 +1968,31 @@ where
             .instrument(span),
         )
     }
+}
+
+/// Reads the client's IP address from the value of the client address header.
+///
+/// The first entry of a comma-separated list is the client.  It is an IP address, with or without a port, or, in an RFC 7239
+/// `forwarded` header, a `for=` parameter that holds one.  Anything else, such as an empty entry or an obfuscated identifier,
+/// gives `None`, so the header never records more than an IP address.
+fn client_address(header: &HeaderName, value: &str) -> Option<IpAddr> {
+    let first = value.split(',').next()?.trim();
+
+    let address = if header == http::header::FORWARDED {
+        first.split(';').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+
+            name.trim().eq_ignore_ascii_case("for").then(|| value.trim().trim_matches('"'))
+        })?
+    } else {
+        first
+    };
+
+    address
+        .parse::<IpAddr>()
+        .or_else(|_| address.parse::<SocketAddr>().map(|socket| socket.ip()))
+        .ok()
+        .or_else(|| address.strip_prefix('[')?.strip_suffix(']')?.parse().ok())
 }
 
 // Non-reqwest noop-client.
@@ -2867,6 +2899,71 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["data"]["baseData"]["source"], "192.0.2.9");
         assert_never_sent(&client, &["203.0.113.7", "198.51.100.1"]);
+    }
+
+    #[test]
+    fn the_client_address_is_the_ip_address_of_the_first_entry() {
+        let x_forwarded_for = HeaderName::from_static("x-forwarded-for");
+        let forwarded = http::header::FORWARDED;
+
+        let cases: &[(&HeaderName, &str, Option<&str>)] = &[
+            (&x_forwarded_for, "203.0.113.7, 198.51.100.1", Some("203.0.113.7")),
+            (&x_forwarded_for, " 203.0.113.7 ", Some("203.0.113.7")),
+            (&x_forwarded_for, "203.0.113.7:4711", Some("203.0.113.7")),
+            (&x_forwarded_for, "2001:db8::1, 198.51.100.1", Some("2001:db8::1")),
+            (&x_forwarded_for, "[2001:db8::1]:4711", Some("2001:db8::1")),
+            (&x_forwarded_for, "[2001:db8::1]", Some("2001:db8::1")),
+            (&x_forwarded_for, "", None),
+            (&x_forwarded_for, " , 198.51.100.1", None),
+            (&x_forwarded_for, "not an address", None),
+            (&x_forwarded_for, "for=192.0.2.60", None),
+            (&forwarded, "for=192.0.2.60;proto=http;by=203.0.113.43", Some("192.0.2.60")),
+            (&forwarded, "proto=https; For=\"[2001:db8:cafe::17]:4711\", for=192.0.2.1", Some("2001:db8:cafe::17")),
+            (&forwarded, "for=_hidden, for=192.0.2.1", None),
+            (&forwarded, "for=unknown", None),
+            (&forwarded, "by=203.0.113.43", None),
+        ];
+
+        for (header, value, expected) in cases {
+            let address = client_address(header, value).map(|address| address.to_string());
+
+            assert_eq!(address.as_deref(), *expected, "{header}: {value}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_header_without_an_ip_address_records_an_unknown_client_address() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+        let mut app = invite_app(&telemetry);
+
+        let request = Request::builder().uri("/invite/abc123").header("x-forwarded-for", "").body(Body::empty()).unwrap();
+        assert_eq!(send(&mut app, request).await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["source"], "unknown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_client_address_can_come_from_a_forwarded_header() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_client_address_header(http::header::FORWARDED));
+        let mut app = invite_app(&telemetry);
+
+        let request = Request::builder()
+            .uri("/invite/abc123")
+            .header("forwarded", "for=192.0.2.60;proto=https;by=203.0.113.43, for=198.51.100.1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&mut app, request).await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["source"], "192.0.2.60");
+        assert_never_sent(&client, &["203.0.113.43", "198.51.100.1", "proto="]);
     }
 
     /// A handler for an invite link whose token matches no invite.
