@@ -180,7 +180,8 @@ span as failed, and live metrics still counts exceptions.  Turning logs on also 
 
 Spans and events from the export pipeline itself are left out of the traces and the logs, so sending telemetry never makes more of it.  Those are the spans, the events, and
 the `log` records a `tracing-log` bridge turns into events, from the `opentelemetry*` crates and the crates that send for them: `reqwest`, `hyper`, `hyper_util`,
-`hyper_rustls`, `h2`, `tokio_util`, `want`, `rustls`, `rustls_platform_verifier`, `mio`, and, with reqwest's `hickory-dns` feature, `hickory_resolver` and `hickory_proto`.
+`hyper_rustls`, `h2`, `tokio_util`, `want`, `rustls`, `rustls_platform_verifier`, `mio`, and, with reqwest's `hickory-dns` feature, `hickory_resolver`, `hickory_proto`,
+and `hickory_net`.
 That leaves out the app's own spans and events from those crates too, such as its own `reqwest` calls and its own I/O.  Other layers on your subscriber still get them.
 
 ### Defaults

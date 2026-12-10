@@ -1403,7 +1403,7 @@ where
 ///
 /// This is the `reqwest-client` dependency tree of the exporter, filtered to the crates that log: the HTTP client and its
 /// connection pool, HTTP/2 and its framing, TLS and certificate checks, the I/O driver, and the DNS resolver reqwest's
-/// `hickory-dns` feature brings in.
+/// `hickory-dns` feature brings in, whose networking moved into `hickory_net` in hickory 0.26.
 const EXPORT_PIPELINE_CRATES: &[&str] = &[
     "reqwest",
     "hyper",
@@ -1417,6 +1417,7 @@ const EXPORT_PIPELINE_CRATES: &[&str] = &[
     "mio",
     "hickory_resolver",
     "hickory_proto",
+    "hickory_net",
 ];
 
 /// Whether a span or an event comes from the crates that send the telemetry.
@@ -2632,7 +2633,8 @@ mod tests {
             "rustls_platform_verifier::verification",
             "mio::poll",
             "hickory_resolver::name_server",
-            "hickory_proto::xfer"
+            "hickory_proto::xfer",
+            "hickory_net::udp::udp_client_stream"
         );
 
         // Crates whose names only look like those, and the app's own modules named after them, still log.
@@ -2662,7 +2664,8 @@ mod tests {
             "reqwest::connect",
             "hyper_util::client::legacy::pool",
             "h2::proto::connection",
-            "hickory_resolver::lookup"
+            "hickory_resolver::lookup",
+            "hickory_net::xfer"
         );
 
         tracing::info_span!(target: "hyperactive", "app span").in_scope(|| {});
