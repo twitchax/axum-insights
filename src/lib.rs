@@ -160,7 +160,7 @@ use http_body_util::BodyExt;
 use hyper::Request;
 use opentelemetry::{
     trace::{SpanId, TraceId, TracerProvider},
-    InstrumentationScope, KeyValue,
+    InstrumentationScope, Key, KeyValue,
 };
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_application_insights::{Exporter, HttpClient, LiveMetricsSpanProcessor};
@@ -668,8 +668,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// * An event named `ai.custom` becomes a log message, where on a span it became a custom event.
     /// * An event with an error field recorded as `&dyn Error` becomes an exception, where on a span it became a message with an
     ///   `exception.message` property.
-    /// * A log carries its source location as `code.filepath`, `code.filename`, `code.lineno`, and `code.namespace`, where a span
-    ///   event carries `code.file.path`, `code.line.number`, and `code.module.name`.
+    /// * A log carries `code.filename`, its source file's name, on top of the `code.filepath`, `code.lineno`, and `code.namespace`
+    ///   a span event carries.
     /// * Logs ignore the sampler set with [`AppInsights::with_trace_config`]: every event at or above the minimum level is sent,
     ///   and none carries a sample rate.
     /// * An event with an explicit `parent:` belongs to the span that is current when it happens, not to the parent it names.
@@ -1340,7 +1340,7 @@ where
         .with_span_limits(span_limits)
         .with_resource(resource.into_owned());
 
-    let batch = BatchSpanProcessor::builder(exporter.clone(), runtime.clone()).build();
+    let batch = WithOldCodeNames(BatchSpanProcessor::builder(exporter.clone(), runtime.clone()).build());
 
     builder = if enable_logs {
         builder.with_span_processor(WithoutSpanEvents(batch))
@@ -1451,6 +1451,53 @@ impl<T: SpanProcessor> SpanProcessor for WithoutSpanEvents<T> {
 
     fn on_end(&self, mut span: SpanData) {
         span.events.events.retain(|event| !came_from_tracing(event));
+        self.0.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.0.set_resource(resource);
+    }
+}
+
+/// The names tracing-opentelemetry 0.32 and later give a span's source location, each with the name 0.6 exported it under.
+///
+/// The appender gives logs the old names too, so with these, every signal names the source location the same way.
+const OLD_CODE_NAMES: [(&str, &str); 3] = [("code.file.path", "code.filepath"), ("code.line.number", "code.lineno"), ("code.module.name", "code.namespace")];
+
+/// Exports each span, and each of its events, with the names 0.6 gave their source location, so that queries keyed on those
+/// names keep working.
+#[derive(Debug)]
+struct WithOldCodeNames<T>(T);
+
+/// Renames the source-location attributes to their old names.
+fn rename_to_old_code_names(attributes: &mut [KeyValue]) {
+    for attribute in attributes {
+        if let Some(&(_, old)) = OLD_CODE_NAMES.iter().find(|(new, _)| attribute.key.as_str() == *new) {
+            attribute.key = Key::from_static_str(old);
+        }
+    }
+}
+
+impl<T: SpanProcessor> SpanProcessor for WithOldCodeNames<T> {
+    fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &opentelemetry::Context) {
+        self.0.on_start(span, cx);
+    }
+
+    fn on_end(&self, mut span: SpanData) {
+        rename_to_old_code_names(&mut span.attributes);
+
+        for event in &mut span.events.events {
+            rename_to_old_code_names(&mut event.attributes);
+        }
+
         self.0.on_end(span);
     }
 
@@ -2359,22 +2406,66 @@ mod tests {
         assert_eq!(client.items("Request").len(), 2);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_request_records_its_code_location_but_not_its_target() {
+    /// A handler that opens a span of its own, and logs inside it.
+    async fn querying_handler() -> &'static str {
+        tracing::info_span!("query").in_scope(|| tracing::info!("querying"));
+
+        "page"
+    }
+
+    /// Asserts that the item names its source location as 0.6 did, in the given module of this file.
+    fn assert_old_code_names(item: &serde_json::Value, namespace: &str) {
+        let properties = &item["data"]["baseData"]["properties"];
+
+        for (new, _) in OLD_CODE_NAMES {
+            assert!(properties.get(new).is_none(), "{new}: {properties}");
+        }
+
+        assert_eq!(properties["code.filepath"], "src/lib.rs", "{properties}");
+        assert_eq!(properties["code.namespace"], namespace, "{properties}");
+        assert!(properties["code.lineno"].as_str().is_some_and(|line| line.parse::<u32>().is_ok()), "{properties}");
+    }
+
+    /// Asserts that a span records no `target`, which 0.6 left out.
+    fn assert_no_target(item: &serde_json::Value) {
+        let properties = &item["data"]["baseData"]["properties"];
+
+        assert!(properties.get("target").is_none(), "{properties}");
+    }
+
+    /// Asserts that a request, a dependency, and an event inside the dependency all name their source location as 0.6 did.
+    async fn assert_every_signal_has_the_old_code_names(should_export_logs: bool) {
         let client = CapturingClient::default();
-        let (_guard, telemetry) = install(exporting(&client));
-        let mut app: Router<()> = Router::new().route("/page", get(|| async { "page" })).layer(telemetry.layer());
+        let (_guard, telemetry) = install(exporting(&client).with_logs(should_export_logs));
+        let mut app: Router<()> = Router::new().route("/page", get(querying_handler)).layer(telemetry.layer());
 
         assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
         telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
+        assert_old_code_names(&requests[0], "axum_insights");
+        assert_no_target(&requests[0]);
 
-        let properties = &requests[0]["data"]["baseData"]["properties"];
-        assert!(properties.get("target").is_none(), "{properties}");
-        assert_eq!(properties["code.module.name"], "axum_insights");
-        assert_eq!(properties["code.file.path"], "src/lib.rs");
+        let dependencies = client.items("RemoteDependency");
+        assert_eq!(dependencies.len(), 1);
+        assert_old_code_names(&dependencies[0], "axum_insights::tests");
+        assert_no_target(&dependencies[0]);
+
+        // With logs off, the event rides on its span; with logs on, it is a log.
+        let messages = messages_saying(&client, "querying");
+        assert_eq!(messages.len(), 1);
+        assert_old_code_names(&messages[0], "axum_insights::tests");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_logs_a_request_a_dependency_and_a_span_event_have_the_old_code_names() {
+        assert_every_signal_has_the_old_code_names(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_a_request_a_dependency_and_a_log_have_the_old_code_names() {
+        assert_every_signal_has_the_old_code_names(true).await;
     }
 
     /// The captured messages whose text is `message`.

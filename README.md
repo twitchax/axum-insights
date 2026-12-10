@@ -173,8 +173,7 @@ span as failed, and live metrics still counts exceptions.  Turning logs on also 
   exported with it, as before.
 * An event named `ai.custom` becomes a log message, where on a span the exporter turned it into a custom event.
 * An event with an error field recorded as `&dyn Error` becomes an exception, where on a span it became a message with an `exception.message` property.
-* A log carries its source location as `code.filepath`, `code.filename`, `code.lineno`, and `code.namespace`, where a span event carries `code.file.path`, `code.line.number`, and
-  `code.module.name`.
+* A log carries `code.filename`, its source file's name, on top of the `code.filepath`, `code.lineno`, and `code.namespace` a span event carries.
 * Logs ignore the sampler set with `with_trace_config`: every event at or above the minimum level is sent, and none carries a sample rate.
 * An event with an explicit `parent:` belongs to the span that is current when it happens, not to the parent it names.
 
@@ -285,9 +284,6 @@ With reqwest's `rustls-no-provider` feature instead, install a rustls crypto pro
 
 The new options are off by default, but the upgrade itself changes a few things.
 
-* **Source location properties.**  Requests, dependencies, and the events on them name their source location `code.file.path`, `code.line.number`, and `code.module.name`,
-  where 0.6 sent `code.filepath`, `code.lineno`, and `code.namespace`.  tracing-opentelemetry renamed them, and they can't be kept.  Saved queries, workbooks, and alerts
-  that use the old names need the new ones.  With logs on, logs carry the old names.
 * **Span status.**  A span of your own sets its status message with `otel.status_description`.  `otel.status_message` is no longer read, and lands as a plain property.
 * **Context.**  `opentelemetry::Context::current()` follows the entered `tracing` span, which matters if you propagate context by hand.
 * **Exporter.**  Failed uploads are retried, and live metrics reports the process's CPU and memory, not the machine's.
