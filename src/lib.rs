@@ -1374,11 +1374,17 @@ where
 }
 
 /// Stacks the span layer, the logs layer, and the level filter on top of the given subscriber.
+///
+/// Neither layer sees the spans and events of the export pipeline.
 fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provider: Option<&SdkLoggerProvider>, minimum_level: LevelFilter) -> Dispatch
 where
     T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 {
-    let spans = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer));
+    let spans = tracer.map(|tracer| {
+        tracing_opentelemetry::layer()
+            .with_tracer(tracer)
+            .with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target())))
+    });
     let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target()))));
 
     Dispatch::new(subscriber.with(spans).with(logs).with(minimum_level))
@@ -1388,7 +1394,8 @@ where
 /// `tracing-log` bridge turns into events, with the features any crate in the app may turn on.
 ///
 /// This is the `reqwest-client` dependency tree of the exporter, filtered to the crates that log: the HTTP client and its
-/// connection pool, HTTP/2 and its framing, TLS and certificate checks, and the I/O driver.
+/// connection pool, HTTP/2 and its framing, TLS and certificate checks, the I/O driver, and the DNS resolver reqwest's
+/// `hickory-dns` feature brings in.
 const EXPORT_PIPELINE_CRATES: &[&str] = &[
     "reqwest",
     "hyper",
@@ -1400,12 +1407,14 @@ const EXPORT_PIPELINE_CRATES: &[&str] = &[
     "rustls",
     "rustls_platform_verifier",
     "mio",
+    "hickory_resolver",
+    "hickory_proto",
 ];
 
-/// Whether an event comes from the crates that send the telemetry.
+/// Whether a span or an event comes from the crates that send the telemetry.
 ///
-/// The exporters run on the app's runtime, where OpenTelemetry cannot suppress their own events.  Exporting those as logs
-/// would make every export produce more telemetry to export, so the logs layer drops them.
+/// The exporters run on the app's runtime, where OpenTelemetry cannot suppress their own spans and events.  Exporting those
+/// would make every export produce more telemetry to export, so neither the span layer nor the logs layer sees them.
 fn is_from_export_pipeline(target: &str) -> bool {
     let krate = target.split("::").next().unwrap_or(target);
 
@@ -2548,7 +2557,9 @@ mod tests {
             "want",
             "rustls::client::hs",
             "rustls_platform_verifier::verification",
-            "mio::poll"
+            "mio::poll",
+            "hickory_resolver::name_server",
+            "hickory_proto::xfer"
         );
 
         // Crates whose names only look like those, and the app's own modules named after them, still log.
@@ -2559,6 +2570,34 @@ mod tests {
 
         assert!(messages_saying(&client, "pipeline warning").is_empty());
         assert_eq!(messages_saying(&client, "app warning").len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spans_from_the_export_pipeline_are_not_exported() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+
+        // One span from each crate on the export path that opens spans, such as h2 around each frame it writes.
+        macro_rules! span_from {
+            ($($target:literal),+) => {
+                $(tracing::info_span!(target: $target, "pipeline span").in_scope(|| tracing::info!("inside a pipeline span"));)+
+            };
+        }
+
+        span_from!(
+            "opentelemetry_sdk",
+            "reqwest::connect",
+            "hyper_util::client::legacy::pool",
+            "h2::proto::connection",
+            "hickory_resolver::lookup"
+        );
+
+        tracing::info_span!(target: "hyperactive", "app span").in_scope(|| {});
+        telemetry.shutdown().await.unwrap();
+
+        let dependencies = client.items("RemoteDependency");
+        assert_eq!(dependencies.len(), 1, "{dependencies:?}");
+        assert_eq!(dependencies[0]["data"]["baseData"]["name"], "app span");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
