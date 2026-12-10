@@ -128,6 +128,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{Arc, Once},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{body::Body, extract::MatchedPath, response::Response, RequestPartsExt};
@@ -139,17 +140,24 @@ use opentelemetry::{
     trace::{SpanId, TraceId, TracerProvider},
     InstrumentationScope, KeyValue,
 };
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_application_insights::{Exporter, HttpClient, LiveMetricsSpanProcessor};
 use opentelemetry_sdk::{
     error::OTelSdkResult,
+    logs::{log_processor_with_async_runtime::BatchLogProcessor, SdkLoggerProvider},
     runtime::{RuntimeChannel, Tokio},
-    trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider},
+    trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider, SpanData, SpanEvents, SpanProcessor},
     Resource,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use tower::{Layer, Service};
 use tracing::{Dispatch, Instrument, Level, Span, Subscriber};
-use tracing_subscriber::{filter::LevelFilter, prelude::__tracing_subscriber_SubscriberExt, registry::LookupSpan, Registry};
+use tracing_subscriber::{
+    filter::{filter_fn, LevelFilter},
+    prelude::__tracing_subscriber_SubscriberExt,
+    registry::LookupSpan,
+    Layer as _, Registry,
+};
 
 // Re-exports.
 
@@ -251,6 +259,7 @@ pub struct AppInsightsComplete<P, E> {
     panic_mapper: OptionalPanicMapper<P>,
     success_filter: OptionalSuccessFilter,
     tracer_provider: Option<SdkTracerProvider>,
+    logger_provider: Option<SdkLoggerProvider>,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -263,6 +272,7 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     config: Config,
     client: C,
     enable_live_metrics: bool,
+    enable_logs: bool,
     sample_rate: f64,
     batch_runtime: R,
     minimum_level: LevelFilter,
@@ -284,6 +294,7 @@ impl Default for AppInsights<Base> {
             config: Config::default(),
             client: reqwest::Client::new(),
             enable_live_metrics: false,
+            enable_logs: false,
             sample_rate: 1.0,
             batch_runtime: Tokio,
             minimum_level: LevelFilter::INFO,
@@ -308,6 +319,7 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     config: Config,
     client: C,
     enable_live_metrics: bool,
+    enable_logs: bool,
     sample_rate: f64,
     batch_runtime: R,
     minimum_level: LevelFilter,
@@ -329,6 +341,7 @@ impl Default for AppInsights<Base> {
             config: Config::default(),
             client: NoopClient,
             enable_live_metrics: false,
+            enable_logs: false,
             sample_rate: 1.0,
             batch_runtime: Tokio,
             minimum_level: LevelFilter::INFO,
@@ -360,6 +373,7 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -405,6 +419,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -435,6 +450,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -470,6 +486,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -501,6 +518,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: should_collect_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -513,6 +531,27 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             _phantom1: std::marker::PhantomData,
             _phantom2: std::marker::PhantomData,
         }
+    }
+
+    /// Sets whether or not `tracing` events are exported as Application Insights logs ("trace" items).  The default is false.
+    ///
+    /// With logs on, every event is exported once, as a log, whether or not it happens inside a span: events outside any
+    /// span, such as startup or a background job, reach Application Insights too.  An event inside a request carries that
+    /// request's operation id.  Spans are then exported without their events, so nothing lands twice.  An event that has an
+    /// `exception.type` or `exception.message` field is exported as an exception.
+    ///
+    /// With logs off, as before, an event inside a span is exported with that span, and an event outside any span is dropped.
+    ///
+    /// ```
+    /// use axum_insights::{AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_logs(true);
+    /// ```
+    pub fn with_logs(self, should_export_logs: bool) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights { enable_logs: should_export_logs, ..self }
     }
 
     /// Sets the sample rate for telemetry.  The default is 1.0.
@@ -531,6 +570,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -562,6 +602,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level,
@@ -593,6 +634,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -627,6 +669,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: runtime,
             minimum_level: self.minimum_level,
@@ -657,6 +700,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -690,6 +734,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -728,6 +773,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -765,6 +811,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -807,6 +854,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -851,6 +899,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             config: self.config,
             client: self.client,
             enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
             minimum_level: self.minimum_level,
@@ -919,18 +968,23 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                     panic_mapper: None,
                     success_filter: None,
                     tracer_provider: None,
+                    logger_provider: None,
                     _phantom: std::marker::PhantomData,
                 },
             ));
         }
 
-        let tracer_provider = match self.connection_string {
+        let (tracer_provider, logger_provider) = match self.connection_string {
             Some(connection_string) => {
                 let exporter = Exporter::new_from_connection_string(connection_string, SharedClient(Arc::new(self.client)))?.with_sample_rate(self.sample_rate);
+                let resource = self.config.resource.clone().into_owned();
 
-                Some(build_tracer_provider(&exporter, self.config, &self.batch_runtime, self.enable_live_metrics))
+                let tracer_provider = build_tracer_provider(&exporter, self.config, &self.batch_runtime, self.enable_live_metrics, self.enable_logs);
+                let logger_provider = self.enable_logs.then(|| build_logger_provider(&exporter, resource, &self.batch_runtime));
+
+                (Some(tracer_provider), logger_provider)
             }
-            None => None,
+            None => (None, None),
         };
 
         let tracer = tracer_provider
@@ -939,8 +993,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
         // The two arms build different subscriber types, so each is erased into a `Dispatch`.
         let dispatch = match self.subscriber {
-            Some(subscriber) => compose_subscriber(subscriber, tracer, self.minimum_level),
-            None => compose_subscriber(tracing_subscriber::registry(), tracer, self.minimum_level),
+            Some(subscriber) => compose_subscriber(subscriber, tracer, logger_provider.as_ref(), self.minimum_level),
+            None => compose_subscriber(tracing_subscriber::registry(), tracer, logger_provider.as_ref(), self.minimum_level),
         };
 
         Ok((
@@ -951,6 +1005,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 panic_mapper: self.panic_mapper,
                 success_filter: self.success_filter,
                 tracer_provider,
+                logger_provider,
                 _phantom: std::marker::PhantomData,
             },
         ))
@@ -958,7 +1013,9 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 }
 
 /// Builds the tracer provider that exports spans to Application Insights, and installs it as the global tracer provider.
-fn build_tracer_provider<C, R>(exporter: &Exporter<SharedClient<C>>, config: Config, runtime: &R, enable_live_metrics: bool) -> SdkTracerProvider
+///
+/// When logs carry the `tracing` events, spans are exported without their events, so that no event lands twice.
+fn build_tracer_provider<C, R>(exporter: &Exporter<SharedClient<C>>, config: Config, runtime: &R, enable_live_metrics: bool, enable_logs: bool) -> SdkTracerProvider
 where
     C: HttpClient + 'static,
     R: RuntimeChannel,
@@ -976,8 +1033,15 @@ where
         .with_sampler(sampler)
         .with_id_generator(BoxedIdGenerator(id_generator))
         .with_span_limits(span_limits)
-        .with_resource(resource.into_owned())
-        .with_span_processor(BatchSpanProcessor::builder(exporter.clone(), runtime.clone()).build());
+        .with_resource(resource.into_owned());
+
+    let batch = BatchSpanProcessor::builder(exporter.clone(), runtime.clone()).build();
+
+    builder = if enable_logs {
+        builder.with_span_processor(WithoutSpanEvents(batch))
+    } else {
+        builder.with_span_processor(batch)
+    };
 
     if enable_live_metrics {
         builder = builder.with_span_processor(LiveMetricsSpanProcessor::new(exporter.clone(), runtime.clone()));
@@ -990,14 +1054,67 @@ where
     tracer_provider
 }
 
-/// Stacks the telemetry layer and the level filter on top of the given subscriber.
-fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, minimum_level: LevelFilter) -> Dispatch
+/// Builds the logger provider that exports `tracing` events to Application Insights as logs.
+fn build_logger_provider<C, R>(exporter: &Exporter<SharedClient<C>>, resource: Resource, runtime: &R) -> SdkLoggerProvider
+where
+    C: HttpClient + 'static,
+    R: RuntimeChannel,
+{
+    SdkLoggerProvider::builder()
+        .with_resource(resource)
+        .with_log_processor(BatchLogProcessor::builder(exporter.clone(), runtime.clone()).build())
+        .build()
+}
+
+/// Stacks the span layer, the logs layer, and the level filter on top of the given subscriber.
+fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provider: Option<&SdkLoggerProvider>, minimum_level: LevelFilter) -> Dispatch
 where
     T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 {
-    let telemetry = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer));
+    let spans = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer));
+    let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target()))));
 
-    Dispatch::new(subscriber.with(telemetry).with(minimum_level))
+    Dispatch::new(subscriber.with(spans).with(logs).with(minimum_level))
+}
+
+/// Whether an event comes from the crates that send the telemetry.
+///
+/// The exporters run on the app's runtime, where OpenTelemetry cannot suppress their own events.  Exporting those as logs
+/// would make every export produce more telemetry to export, so the logs layer drops them.
+fn is_from_export_pipeline(target: &str) -> bool {
+    let krate = target.split("::").next().unwrap_or(target);
+
+    krate.starts_with("opentelemetry") || matches!(krate, "hyper" | "hyper_util" | "h2" | "reqwest")
+}
+
+/// Exports each span without its events.
+///
+/// With logs on, every `tracing` event is already exported as a log, so exporting it again as a span event would duplicate it.
+/// The events stay on the span until it ends, where they still mark the span as failed and feed live metrics.
+#[derive(Debug)]
+struct WithoutSpanEvents<T>(T);
+
+impl<T: SpanProcessor> SpanProcessor for WithoutSpanEvents<T> {
+    fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &opentelemetry::Context) {
+        self.0.on_start(span, cx);
+    }
+
+    fn on_end(&self, mut span: SpanData) {
+        span.events = SpanEvents::default();
+        self.0.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.0.set_resource(resource);
+    }
 }
 
 /// Installs a panic hook that emits an `exception` event for every panic, then runs the previous hook.
@@ -1125,7 +1242,10 @@ impl<P, E> AppInsightsComplete<P, E> {
     /// i.force_flush().unwrap();
     /// ```
     pub fn force_flush(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        combine_results([("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::force_flush))])
+        combine_results([
+            ("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::force_flush)),
+            ("logs", self.logger_provider.as_ref().map(SdkLoggerProvider::force_flush)),
+        ])
     }
 
     /// Sends every telemetry item that is waiting in a batch, then shuts down every provider this library installed.
@@ -1154,7 +1274,10 @@ impl<P, E> AppInsightsComplete<P, E> {
     ///
     /// [`tokio::task::spawn_blocking`]: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
     pub fn shutdown(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        combine_results([("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::shutdown))])
+        combine_results([
+            ("traces", self.tracer_provider.as_ref().map(SdkTracerProvider::shutdown)),
+            ("logs", self.logger_provider.as_ref().map(SdkLoggerProvider::shutdown)),
+        ])
     }
 }
 
@@ -1687,10 +1810,31 @@ mod tests {
         assert_eq!(client.items("Request").len(), 2);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_caught_panic_is_exported_as_an_exception() {
+    /// The captured messages whose text is `message`.
+    fn messages_saying(client: &CapturingClient, message: &str) -> Vec<serde_json::Value> {
+        client.items("Message").into_iter().filter(|item| item["data"]["baseData"]["message"] == message).collect()
+    }
+
+    /// The captured exceptions whose type is `type_name`.
+    fn exceptions_of_type(client: &CapturingClient, type_name: &str) -> Vec<serde_json::Value> {
+        client
+            .items("Exception")
+            .into_iter()
+            .filter(|item| item["data"]["baseData"]["exceptions"][0]["typeName"] == type_name)
+            .collect()
+    }
+
+    /// A handler that logs inside the request span.
+    async fn logging_handler() -> &'static str {
+        tracing::info!("loading the page");
+
+        "page"
+    }
+
+    /// Asserts that a caught panic is exported once as an exception that belongs to its request.
+    async fn assert_caught_panic_is_exported_once(should_export_logs: bool) {
         let client = CapturingClient::default();
-        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true));
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_logs(should_export_logs));
         let mut app: Router<()> = Router::new().route("/boom", get(panicking_handler)).layer(telemetry.layer());
 
         assert_eq!(get_status(&mut app, "/boom").await, StatusCode::INTERNAL_SERVER_ERROR);
@@ -1701,13 +1845,92 @@ mod tests {
         assert_eq!(requests[0]["data"]["baseData"]["success"], false);
         assert_eq!(requests[0]["data"]["baseData"]["responseCode"], "500");
 
-        let panics: Vec<_> = client
-            .items("Exception")
-            .into_iter()
-            .filter(|exception| exception["data"]["baseData"]["exceptions"][0]["typeName"] == "PANIC")
-            .collect();
-        assert_eq!(panics.len(), 1);
-        assert_eq!(panics[0]["tags"]["ai.operation.id"], requests[0]["tags"]["ai.operation.id"]);
+        // The panic hook reports the panic, and the middleware reports the 500 it turned into.
+        for type_name in ["PANIC", "HTTP 500"] {
+            let exceptions = exceptions_of_type(&client, type_name);
+            assert_eq!(exceptions.len(), 1, "{type_name}");
+            assert_eq!(exceptions[0]["tags"]["ai.operation.id"], requests[0]["tags"]["ai.operation.id"], "{type_name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caught_panic_is_exported_as_an_exception() {
+        assert_caught_panic_is_exported_once(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_a_caught_panic_is_exported_as_an_exception() {
+        assert_caught_panic_is_exported_once(true).await;
+    }
+
+    /// Asserts that an event inside a request is exported once, and belongs to that request.
+    async fn assert_in_span_event_is_exported_once(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(should_export_logs));
+        let mut app: Router<()> = Router::new().route("/page", get(logging_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+
+        let messages = messages_saying(&client, "loading the page");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["tags"]["ai.operation.id"], requests[0]["tags"]["ai.operation.id"]);
+        assert_eq!(messages[0]["tags"]["ai.operation.parentId"], requests[0]["data"]["baseData"]["id"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_an_in_span_event_is_exported_once_with_its_operation_id() {
+        assert_in_span_event_is_exported_once(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_logs_an_in_span_event_is_exported_once_with_its_span() {
+        assert_in_span_event_is_exported_once(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_an_event_outside_any_span_is_exported_as_a_log() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true));
+
+        tracing::warn!(job = "cleanup", "background job finished");
+        telemetry.shutdown().unwrap();
+
+        let messages = messages_saying(&client, "background job finished");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["data"]["baseData"]["severityLevel"], 2);
+        assert_eq!(messages[0]["data"]["baseData"]["properties"]["job"], "cleanup");
+        assert_eq!(messages[0]["tags"]["ai.cloud.role"], "namespace.name");
+        assert!(messages[0]["tags"].get("ai.operation.id").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_logs_an_event_outside_any_span_is_not_exported() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client));
+
+        tracing::warn!(job = "cleanup", "background job finished");
+        telemetry.shutdown().unwrap();
+
+        assert!(messages_saying(&client, "background job finished").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_events_from_the_export_pipeline_are_not_exported() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true));
+
+        tracing::warn!(target: "opentelemetry_sdk", "pipeline warning");
+        tracing::warn!(target: "hyper_util::client::legacy", "pipeline warning");
+        tracing::warn!(target: "reqwest::connect", "pipeline warning");
+        tracing::warn!(target: "hyperactive", "app warning");
+        telemetry.shutdown().unwrap();
+
+        assert!(messages_saying(&client, "pipeline warning").is_empty());
+        assert_eq!(messages_saying(&client, "app warning").len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
