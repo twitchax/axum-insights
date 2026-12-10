@@ -95,9 +95,9 @@
 //!     // ...
 //!     .layer(telemetry.layer());
 //!
-//! // Record your own metrics through the global meter provider.
+//! // Record your own metrics through the global meter provider of this crate's `opentelemetry`.
 //!
-//! let invites_sent = opentelemetry::global::meter("app").u64_counter("invites_sent").build();
+//! let invites_sent = axum_insights::exports::opentelemetry::global::meter("app").u64_counter("invites_sent").build();
 //! invites_sent.add(1, &[]);
 //!
 //! // Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch with
@@ -692,6 +692,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     ///
     /// With metrics on, the app can record its own metrics through [`opentelemetry::global::meter`], and they are exported
     /// as Application Insights metrics (`customMetrics`) once a minute, or at the interval in `OTEL_METRIC_EXPORT_INTERVAL`.
+    /// Each version of `opentelemetry` has its own global, so record through the version this crate uses, which
+    /// [`exports::opentelemetry`] re-exports.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};

@@ -108,9 +108,9 @@ let app: Router<()> = Router::new()
     // ...
     .layer(telemetry.layer());
 
-// Record your own metrics through the global meter provider.
+// Record your own metrics through the global meter provider of this crate's `opentelemetry`.
 
-let invites_sent = opentelemetry::global::meter("app").u64_counter("invites_sent").build();
+let invites_sent = axum_insights::exports::opentelemetry::global::meter("app").u64_counter("invites_sent").build();
 invites_sent.add(1, &[]);
 
 // Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch with
@@ -157,7 +157,7 @@ Each signal goes to the same Application Insights resource, through the same exp
 |---|---|---|---|
 | Traces | a connection string | A request for each HTTP request, and a dependency for every other span.  With logs off, also each `tracing` event inside a span. | `requests` and `dependencies`, and with logs off, `traces` and `exceptions` |
 | Logs | `with_logs(true)` | Each `tracing` event at or above the minimum level, in or out of a span.  An event with an `exception.type` or `exception.message` field becomes an exception. | `traces` and `exceptions` |
-| Metrics | `with_metrics(true)` | The metrics the app records through `opentelemetry::global::meter`, sent once a minute (or every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds). | `customMetrics` |
+| Metrics | `with_metrics(true)` | The metrics the app records through `opentelemetry::global::meter`, of this crate's `opentelemetry` version, sent once a minute (or every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds). | `customMetrics` |
 | Live metrics | `with_live_metrics(true)` | Request, dependency, and exception rates, and the process's CPU and memory, while someone has the Live Metrics view open. | Live Metrics only, nothing is stored |
 
 ### Logs
@@ -187,8 +187,10 @@ That leaves out the app's own spans and events from those crates too, such as it
 
 The new options keep the 0.6 behavior until you turn them on.  The upgrade itself changes a few other things, listed under [Upgrading from 0.6](#upgrading-from-06).
 
-* **Logs are off.**  Turning them on sends every event at or above the minimum level, which is more to ingest and pay for, and it moves in-span events from the span to the logs.
-* **Metrics are off.**  Turning them on installs a global meter provider, which is a process-wide side effect a library shouldn't take on unasked.
+* **Logs are off.**  Turning them on sends every event at or above the minimum level, whatever the trace sampler says, which is more to ingest and pay for, and it moves
+  in-span events from the span to the logs.
+* **Metrics are off.**  Turning them on installs a global meter provider, which is a process-wide side effect a library shouldn't take on unasked.  Each version of
+  `opentelemetry` has its own global, so record through the same version as this crate, or through `axum_insights::exports::opentelemetry`.
 * **The URL is the full URI.**  Only the app knows which of its URLs carry something private, so it picks the mapper.
 * **The client address comes from `x-forwarded-for`.**  The right header depends on what sits in front of the app.
 * **Shutdown waits at most 3 seconds.**  That leaves room inside the 5 to 10 seconds hosts commonly give a process to stop.
