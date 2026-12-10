@@ -100,9 +100,8 @@
 //! let invites_sent = opentelemetry::global::meter("app").u64_counter("invites_sent").build();
 //! invites_sent.add(1, &[]);
 //!
-//! // Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch.
-//!
-//! telemetry.shutdown().unwrap();
+//! // Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch with
+//! // `telemetry.shutdown().await` (see "Shutdown" below).
 //!
 //! // Then, in a handler, you would use the `tracing` macros to emit telemetry.
 //!
@@ -146,6 +145,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     error::Error,
+    future::Future,
     panic::{self, AssertUnwindSafe},
     sync::{mpsc::RecvTimeoutError, Arc, Once},
     task::{Context, Poll},
@@ -1578,21 +1578,27 @@ impl<P, E> AppInsightsComplete<P, E> {
 
     /// Sends every telemetry item that is waiting in a batch, and keeps exporting afterwards.
     ///
-    /// Like [`AppInsightsComplete::shutdown`], this blocks the calling thread until the exporters finish, or until the shutdown
-    /// timeout runs out, and it returns an error naming the signals that did not finish in time.
+    /// Like [`AppInsightsComplete::shutdown`], it returns once the exporters finish, or once the shutdown timeout runs out, with
+    /// an error naming the signals that did not finish in time, and it has to be awaited while the exporters' runtime runs.
+    ///
+    /// A signal that does not finish in time keeps a thread waiting on its exporter until the exporter answers, so calling this
+    /// over and over while Application Insights cannot be reached piles up threads.
     ///
     /// ```
     /// use axum_insights::AppInsights;
     ///
+    /// # #[tokio::main]
+    /// # async fn main() {
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
     ///     .build_and_set_global_default()
     ///     .unwrap();
     ///
-    /// i.force_flush().unwrap();
+    /// i.force_flush().await.unwrap();
+    /// # }
     /// ```
-    pub fn force_flush(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    pub fn force_flush(&self) -> impl Future<Output = Result<(), Box<dyn Error + Send + Sync + 'static>>> + Send + 'static {
         self.run_on_every_provider(|provider, _| provider.force_flush(), |provider, _| provider.force_flush(), |provider, _| provider.force_flush())
     }
 
@@ -1601,19 +1607,25 @@ impl<P, E> AppInsightsComplete<P, E> {
     /// Call it once, as the app exits, after the server has stopped taking requests: telemetry recorded afterwards is dropped,
     /// and a second call returns an error.  Without it, whatever is still waiting in a batch when the process exits is lost.
     ///
-    /// This blocks the calling thread until the exporters finish, or until the shutdown timeout runs out (3 seconds by default,
-    /// see [`AppInsights::with_shutdown_timeout`]), whichever comes first, so a stop never waits on an Application Insights
-    /// that cannot be reached.  When the time runs out, it returns an error naming the signals that did not finish, and those
-    /// keep trying in the background until the process exits.
+    /// The exporters run on the runtime the telemetry was built on (see [`AppInsights::with_runtime`]), so await this while that
+    /// runtime still runs, such as at the end of `#[tokio::main] async fn main`.  It waits on threads of its own, which leaves the
+    /// runtime free to run the exporters, so it works on a current-thread runtime and on a runtime with a single worker too.
     ///
-    /// The exporters run on the runtime given to [`AppInsights::with_runtime`].  With the default multi-threaded Tokio runtime,
-    /// call it from `main` after the server returns, or from [`tokio::task::spawn_blocking`].  Called from a task on a
-    /// current-thread runtime, it sends nothing, because the exporters cannot run while that one thread waits, and it returns
-    /// an error once the timeout runs out.
+    /// It returns once the exporters finish, or once the shutdown timeout runs out (3 seconds by default, see
+    /// [`AppInsights::with_shutdown_timeout`]), whichever comes first, so a stop never waits on an Application Insights that cannot
+    /// be reached.  When the time runs out, it returns an error naming the signals that did not finish, and those keep trying in
+    /// the background until the process exits.  Once the runtime is gone, it fails at once, with an error saying the exporters'
+    /// channels are closed.
+    ///
+    /// Don't block a runtime's thread on it, such as with `futures::executor::block_on` inside a current-thread runtime: the
+    /// exporters need that thread, so nothing is sent until the timeout runs out.  From synchronous code outside the runtime,
+    /// `runtime.block_on(telemetry.shutdown())` works.
     ///
     /// ```
     /// use axum_insights::AppInsights;
     ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
@@ -1622,11 +1634,10 @@ impl<P, E> AppInsightsComplete<P, E> {
     ///
     /// // ... serve the app ...
     ///
-    /// i.shutdown().unwrap();
+    /// i.shutdown().await.unwrap();
+    /// # }
     /// ```
-    ///
-    /// [`tokio::task::spawn_blocking`]: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
-    pub fn shutdown(&self) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    pub fn shutdown(&self) -> impl Future<Output = Result<(), Box<dyn Error + Send + Sync + 'static>>> + Send + 'static {
         self.run_on_every_provider(
             SdkTracerProvider::shutdown_with_timeout,
             SdkLoggerProvider::shutdown_with_timeout,
@@ -1654,12 +1665,14 @@ impl<P, E> AppInsightsComplete<P, E> {
     }
 
     /// Runs one operation on every installed provider, within the shutdown timeout.
+    ///
+    /// The waiting happens on a thread of its own, so the caller's thread, which may be the one that runs the exporters, stays free.
     fn run_on_every_provider(
         &self,
         traces: fn(&SdkTracerProvider, Duration) -> OTelSdkResult,
         logs: fn(&SdkLoggerProvider, Duration) -> OTelSdkResult,
         metrics: fn(&SdkMeterProvider, Duration) -> OTelSdkResult,
-    ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    ) -> impl Future<Output = Result<(), Box<dyn Error + Send + Sync + 'static>>> + Send + 'static {
         let mut operations: Vec<ProviderOperation> = Vec::with_capacity(3);
 
         if let Some(provider) = self.tracer_provider.clone() {
@@ -1674,7 +1687,17 @@ impl<P, E> AppInsightsComplete<P, E> {
             operations.push(("metrics", Box::new(move |timeout| metrics(&provider, timeout))));
         }
 
-        run_with_timeout(operations, self.shutdown_timeout)
+        let timeout = self.shutdown_timeout;
+
+        async move {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+
+            std::thread::Builder::new().name("axum-insights-wait".to_owned()).spawn(move || {
+                let _ = sender.send(run_with_timeout(operations, timeout));
+            })?;
+
+            receiver.await?
+        }
     }
 }
 
@@ -2201,7 +2224,7 @@ mod tests {
         assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
 
         // The span batch waits five seconds before it sends on its own, so only the shutdown can have sent this request by now.
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2209,7 +2232,7 @@ mod tests {
         assert_eq!(requests[0]["tags"]["ai.cloud.role"], "namespace.name");
 
         // Everything is shut down now, so a second shutdown has nothing left to do.
-        assert!(telemetry.shutdown().is_err());
+        assert!(telemetry.shutdown().await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2219,11 +2242,11 @@ mod tests {
         let mut app: Router<()> = Router::new().route("/page", get(|| async { "page" })).layer(telemetry.layer());
 
         assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
-        telemetry.force_flush().unwrap();
+        telemetry.force_flush().await.unwrap();
         assert_eq!(client.items("Request").len(), 1);
 
         assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
         assert_eq!(client.items("Request").len(), 2);
     }
 
@@ -2255,7 +2278,7 @@ mod tests {
         let mut app: Router<()> = Router::new().route("/boom", get(panicking_handler)).layer(telemetry.layer());
 
         assert_eq!(get_status(&mut app, "/boom").await, StatusCode::INTERNAL_SERVER_ERROR);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2287,7 +2310,7 @@ mod tests {
         let mut app: Router<()> = Router::new().route("/page", get(logging_handler)).layer(telemetry.layer());
 
         assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2314,7 +2337,7 @@ mod tests {
         let (_guard, telemetry) = install(exporting(&client).with_logs(true));
 
         tracing::warn!(job = "cleanup", "background job finished");
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let messages = messages_saying(&client, "background job finished");
         assert_eq!(messages.len(), 1);
@@ -2330,7 +2353,7 @@ mod tests {
         let (_guard, telemetry) = install(exporting(&client));
 
         tracing::warn!(job = "cleanup", "background job finished");
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         assert!(messages_saying(&client, "background job finished").is_empty());
     }
@@ -2368,7 +2391,7 @@ mod tests {
         tracing::warn!(target: "hyperactive", "app warning");
         tracing::warn!(target: "wanted::list", "app warning");
         tracing::warn!(target: "app::rustls", "app warning");
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         assert!(messages_saying(&client, "pipeline warning").is_empty());
         assert_eq!(messages_saying(&client, "app warning").len(), 3);
@@ -2392,7 +2415,7 @@ mod tests {
         }
 
         tracing_log::format_trace(&log::Record::builder().target("app::jobs").level(log::Level::Warn).args(format_args!("app record")).build()).unwrap();
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         assert!(messages_saying(&client, "pipeline record").is_empty());
         assert_eq!(messages_saying(&client, "app record").len(), 1);
@@ -2407,7 +2430,7 @@ mod tests {
         // One 404 from a handler, and one from the router's fallback.
         assert_eq!(get_status(&mut app, "/gone").await, StatusCode::NOT_FOUND);
         assert_eq!(get_status(&mut app, "/nowhere").await, StatusCode::NOT_FOUND);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 2);
@@ -2437,14 +2460,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_metrics_a_recorded_counter_is_exported() {
-        let _global_meter_provider = lock_global_meter_provider();
+        let _global_meter_provider = lock_global_meter_provider().await;
         let client = CapturingClient::default();
         let (_guard, telemetry) = install(exporting(&client).with_metrics(true));
 
         let counter = opentelemetry::global::meter("tests").u64_counter("invites_sent").build();
         counter.add(2, &[KeyValue::new("channel", "email")]);
         counter.add(3, &[KeyValue::new("channel", "email")]);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let metrics: Vec<_> = client
             .items("Metric")
@@ -2488,7 +2511,7 @@ mod tests {
         let mut app = invite_app(&telemetry);
 
         assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2504,7 +2527,7 @@ mod tests {
         let mut app = invite_app(&telemetry);
 
         assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2521,7 +2544,7 @@ mod tests {
         let mut app = invite_app(&telemetry);
 
         assert_eq!(get_status(&mut app, "/nowhere?next=/x").await, StatusCode::NOT_FOUND);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2536,7 +2559,7 @@ mod tests {
         let mut app = invite_app(&telemetry);
 
         assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2551,7 +2574,7 @@ mod tests {
         let mut app = invite_app(&telemetry);
 
         assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2568,7 +2591,7 @@ mod tests {
         let mut app = invite_app(&telemetry);
 
         assert_eq!(send(&mut app, invite_request()).await, StatusCode::OK);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2595,7 +2618,7 @@ mod tests {
         let mut app: Router<()> = Router::new().route("/invite/{token}", get(missing_invite_handler)).layer(telemetry.layer());
 
         assert_eq!(send(&mut app, invite_request()).await, StatusCode::NOT_FOUND);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         let requests = client.items("Request");
         assert_eq!(requests.len(), 1);
@@ -2614,10 +2637,10 @@ mod tests {
     }
 
     /// Serializes the tests that install a global meter provider, so one test's counter never lands in another test's provider.
-    fn lock_global_meter_provider() -> std::sync::MutexGuard<'static, ()> {
-        static GLOBAL_METER_PROVIDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    async fn lock_global_meter_provider() -> tokio::sync::MutexGuard<'static, ()> {
+        static GLOBAL_METER_PROVIDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-        GLOBAL_METER_PROVIDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        GLOBAL_METER_PROVIDER.lock().await
     }
 
     /// An HTTP client that never answers, like an Application Insights that cannot be reached.
@@ -2661,48 +2684,48 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_gives_up_at_its_timeout_when_ingestion_never_answers() {
-        let _global_meter_provider = lock_global_meter_provider();
+        let _global_meter_provider = lock_global_meter_provider().await;
         let timeout = Duration::from_millis(500);
         let (_guard, telemetry) = waiting_on_a_silent_endpoint(timeout);
 
         let started = Instant::now();
-        let result = telemetry.shutdown();
+        let result = telemetry.shutdown().await;
 
         assert_gave_up_at_the_timeout(result, started.elapsed(), timeout);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn force_flush_gives_up_at_its_timeout_when_ingestion_never_answers() {
-        let _global_meter_provider = lock_global_meter_provider();
+        let _global_meter_provider = lock_global_meter_provider().await;
         let timeout = Duration::from_millis(500);
         let (_guard, telemetry) = waiting_on_a_silent_endpoint(timeout);
 
         let started = Instant::now();
-        let result = telemetry.force_flush();
+        let result = telemetry.force_flush().await;
 
         assert_gave_up_at_the_timeout(result, started.elapsed(), timeout);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zero_shutdown_timeout_gives_up_at_once() {
-        let _global_meter_provider = lock_global_meter_provider();
+        let _global_meter_provider = lock_global_meter_provider().await;
         let (_guard, telemetry) = waiting_on_a_silent_endpoint(Duration::ZERO);
 
         let started = Instant::now();
-        let result = telemetry.shutdown();
+        let result = telemetry.shutdown().await;
 
         assert_gave_up_at_the_timeout(result, started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_timeout_of_duration_max_waits_for_every_signal() {
-        let _global_meter_provider = lock_global_meter_provider();
+        let _global_meter_provider = lock_global_meter_provider().await;
         let client = CapturingClient::default();
         let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_metrics(true).with_shutdown_timeout(Duration::MAX));
 
         tracing::info_span!("job").in_scope(|| tracing::info!("working"));
         opentelemetry::global::meter("tests").u64_counter("jobs").build().add(1, &[]);
-        telemetry.shutdown().unwrap();
+        telemetry.shutdown().await.unwrap();
 
         assert_eq!(client.items("RemoteDependency").len(), 1);
         assert_eq!(messages_saying(&client, "working").len(), 1);
@@ -2744,6 +2767,52 @@ mod tests {
 
         assert_eq!(error, "logs: panicked before it finished");
         assert!(started.elapsed() < Duration::from_secs(30), "waited for the timeout");
+    }
+
+    #[tokio::test]
+    async fn on_a_current_thread_runtime_shutdown_sends_every_signal() {
+        let _global_meter_provider = lock_global_meter_provider().await;
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_metrics(true));
+        let mut app: Router<()> = Router::new().route("/page", get(logging_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        opentelemetry::global::meter("tests").u64_counter("pages").build().add(1, &[]);
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(client.items("Request").len(), 1);
+        assert_eq!(messages_saying(&client, "loading the page").len(), 1);
+        assert_eq!(client.items("Metric").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn from_a_task_on_a_single_worker_runtime_shutdown_sends_what_is_waiting() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true));
+        let mut app: Router<()> = Router::new().route("/page", get(logging_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        tokio::spawn(telemetry.shutdown()).await.unwrap().unwrap();
+
+        assert_eq!(client.items("Request").len(), 1);
+        assert_eq!(messages_saying(&client, "loading the page").len(), 1);
+    }
+
+    #[test]
+    fn once_the_runtime_is_gone_shutdown_fails_at_once() {
+        let client = CapturingClient::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (guard, telemetry) = runtime.block_on(async { install(exporting(&client).with_logs(true).with_shutdown_timeout(Duration::from_secs(60))) });
+
+        drop(guard);
+        drop(runtime);
+
+        let started = Instant::now();
+        let error = futures::executor::block_on(telemetry.shutdown()).unwrap_err().to_string();
+
+        assert!(started.elapsed() < Duration::from_secs(30), "waited for the timeout");
+        assert!(error.contains("traces: ") && error.contains("logs: "), "{error}");
+        assert!(!error.contains("did not finish"), "{error}");
     }
 
     /// Runs the function on a thread of its own, and tells whether it returned within the limit.

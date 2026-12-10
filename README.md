@@ -113,9 +113,8 @@ let app: Router<()> = Router::new()
 let invites_sent = opentelemetry::global::meter("app").u64_counter("invites_sent").build();
 invites_sent.add(1, &[]);
 
-// Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch.
-
-telemetry.shutdown().unwrap();
+// Serve the app.  Once the server returns, send the telemetry that is still waiting in a batch with
+// `telemetry.shutdown().await` (see "Shutdown" below).
 
 // Then, in a handler, you would use the `tracing` macros to emit telemetry.
 
@@ -188,16 +187,20 @@ The new options keep the 0.6 behavior until you turn them on.
 
 ## Shutdown
 
-`build_and_set_global_default` returns an `AppInsightsComplete`.  Keep it until the app exits, and call `shutdown` on it once the server returns.
+`build_and_set_global_default` returns an `AppInsightsComplete`.  Keep it until the app exits, and once the server returns, await `shutdown` on it.
 It sends what is still waiting in a batch (spans wait up to 5 seconds, logs 1 second, and metrics a minute), then shuts down every provider this library installed.
 Without it, whatever is still waiting when the process exits is lost.  `force_flush` sends what is waiting, and keeps exporting afterwards.
 
-Both block the calling thread while the exporters run on the async runtime, but never longer than the shutdown timeout: 3 seconds by default, set with `with_shutdown_timeout`.
+Both are async.  Await them while the runtime the telemetry was built on still runs, as at the end of `main` below.  They wait on threads of their own, which leaves
+the runtime free to run the exporters, so they work the same on the default multi-threaded runtime, on `#[tokio::main(flavor = "current_thread")]`, and on a runtime
+with a single worker.  From synchronous code outside the runtime, use `runtime.block_on(telemetry.shutdown())`.  Don't block one of the runtime's own threads on them,
+such as with `futures::executor::block_on` inside a current-thread runtime: the exporters need that thread, so nothing is sent.
+
+They never wait longer than the shutdown timeout: 3 seconds by default, set with `with_shutdown_timeout`.
 The signals flush at the same time, and if Application Insights doesn't answer in time, the call returns an error naming the signals that didn't finish.
 Pick a timeout that fits inside the time your host gives the process to stop, less the time the server takes to finish its requests.
-
-Call them from `main` after the server returns, as below, or from `tokio::task::spawn_blocking`.
-Called from a task on a current-thread runtime, they send nothing, because the exporters cannot run while that one thread waits.
+A signal that doesn't finish in time keeps a thread waiting on its exporter, so calling `force_flush` over and over while Application Insights can't be reached piles up threads.
+Once the runtime is gone, both fail at once.
 
 ```rust
 use axum::{routing::get, Router};
@@ -220,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await?;
 
     // The server has stopped taking requests: send what is still waiting in a batch, and shut down.
-    telemetry.shutdown()
+    telemetry.shutdown().await
 }
 ```
 
