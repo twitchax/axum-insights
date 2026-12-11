@@ -287,11 +287,15 @@ message:
 * `PanicMessage::redacted(|message| ...)` sends the message of every panic, through your function first.  An app that handles personal data
   should choose this over `Full`, and have the function take out what the app must not keep, such as email addresses and tokens: the exception
   is stored in your Application Insights resource for as long as the resource keeps data, and anyone with access to the resource can read it.
-  The function must not panic, since a panic inside the panic hook aborts the process.
+  * The function runs for every panic in the process, not only one that a request's handler caused.
+  * It runs on the panicking thread before it unwinds, while the panicking code still holds its locks, so it must not block, or take a lock your
+    app may hold, such as a `Mutex` around a list of words to take out: the thread could hang, or the process abort.
+  * It must not panic, since a panic inside the panic hook aborts the process.
 
 The panic mapper gets the same text the exception does.  The response body never quotes the panic, unless your panic mapper puts the text there.
 This library's panic hook runs the hook that was in place before it, which is Rust's own unless your app set another, and Rust's own prints the
-full message to stderr in every mode, so a platform that collects stderr keeps it too.
+full message to stderr in every mode, so a platform that collects stderr keeps it too.  To scrub stderr as well, set a quieter hook of your own
+with `std::panic::set_hook` before `build_and_set_global_default`: this library's hook then runs yours, in place of Rust's.
 
 ## TLS
 

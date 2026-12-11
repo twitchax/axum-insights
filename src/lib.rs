@@ -377,10 +377,18 @@ impl std::fmt::Debug for PanicRedactor {
 }
 
 impl PanicMessage {
-    /// The message of every panic, passed through `redact` before it goes anywhere.
+    /// The message of every panic, passed through `redact` before it is exported or given to the panic mapper.
     ///
-    /// `redact` runs in the panic hook, on the panicking thread, and again before the panic mapper, so it should give the same
-    /// answer for the same message.  It must not panic: a panic inside a panic hook aborts the process.
+    /// * `redact` runs in the panic hook for every panic in the process, not only one that a request's handler caused, and
+    ///   again before the panic mapper, so it should give the same answer for the same message.
+    /// * The hook runs on the panicking thread before it unwinds, while the panicking code still holds its locks.  So `redact`
+    ///   must not block, or take a lock the app may hold, such as a `Mutex` around a list of words to take out: the thread
+    ///   could hang, or the process abort.
+    /// * It must not panic, since a panic inside a panic hook aborts the process.
+    ///
+    /// It doesn't reach Rust's own panic hook, which prints the full message to stderr.  An app that wants stderr scrubbed
+    /// too sets a quieter hook of its own with `std::panic::set_hook` before [`AppInsights::build_and_set_global_default`].
+    /// This crate's hook then runs that one, in place of Rust's.
     pub fn redacted(redact: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
         Self::Redacted(PanicRedactor(Arc::new(redact)))
     }
@@ -1585,6 +1593,12 @@ where
 ///
 /// It also carries the build's [`PanicMessage`] for the panic hook, which is one for the whole process, and so finds the build
 /// it reports to through the subscriber that is current on the panicking thread.
+///
+/// The level hint of the stack under it is taken once, in `on_layer`, and `tracing` combines it with the stack's live hint by
+/// taking the more verbose of the two.  So a `reload` layer in the app's subscriber that raises its level works, and one that
+/// lowers it only leaves more switched on than it needs.  But a reload to a layer with no hint at all, such as a boxed layer
+/// with no filter, is not seen: the process keeps the level from when the subscriber was built, and events the new layer
+/// wants below it stay switched off.
 struct OuterLayer {
     minimum_level: LevelFilter,
     panic_message: PanicMessage,
