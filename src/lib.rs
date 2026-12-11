@@ -2617,6 +2617,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_an_error_type_a_caught_panic_exports_its_500_with_the_default_message() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_error_type::<WebError>());
+        let mut app: Router<()> = Router::new().route("/boom", get(secret_panicking_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_boom(&mut app).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        telemetry.shutdown().await.unwrap();
+
+        // The error type now parses the default body, so the 500 carries its message, and only the panic carries the panic's.
+        let errors = exceptions_of_type(&client, "HTTP 500");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["data"]["baseData"]["exceptions"][0]["message"], "Internal Server Error");
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+
+        for item in [&errors[0], &requests[0]] {
+            assert!(!item.to_string().contains(PANIC_SECRET), "{item}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panic_mapper_still_sets_the_answer_to_a_caught_panic() {
         let client = CapturingClient::default();
         let insights = exporting(&client).with_catch_panic(true).with_panic_mapper(|panic| (503, WebError { status: 503, message: panic }));
