@@ -68,7 +68,8 @@ let telemetry = AppInsights::default()
     .with_shutdown_timeout(Duration::from_secs(3))
     // Sets the sample rate for telemetry.  Default is 1.0.
     .with_sample_rate(1.0)
-    // Sets the minimum level for telemetry.  Default is INFO.
+    // Sets the minimum level of the spans and events this crate exports.  Default is INFO.  The layers of your own subscriber
+    // keep their own filters.
     .with_minimum_level(LevelFilter::INFO)
     // Sets the subscriber to use for telemetry.  Default is a new subscriber.
     .with_subscriber(tracing_subscriber::registry())

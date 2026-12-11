@@ -55,7 +55,8 @@
 //!     .with_shutdown_timeout(Duration::from_secs(3))
 //!     // Sets the sample rate for telemetry.  Default is 1.0.
 //!     .with_sample_rate(1.0)
-//!     // Sets the minimum level for telemetry.  Default is INFO.
+//!     // Sets the minimum level of the spans and events this crate exports.  Default is INFO.  The layers of your own subscriber
+//!     // keep their own filters.
 //!     .with_minimum_level(LevelFilter::INFO)
 //!     // Sets the subscriber to use for telemetry.  Default is a new subscriber.
 //!     .with_subscriber(tracing_subscriber::registry())
@@ -176,9 +177,9 @@ use opentelemetry_sdk::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use tower::{Layer, Service};
-use tracing::{Dispatch, Instrument, Level, Span, Subscriber};
+use tracing::{Dispatch, Instrument, Level, Metadata, Span, Subscriber};
 use tracing_subscriber::{
-    filter::{filter_fn, LevelFilter},
+    filter::{filter_fn, FilterFn, LevelFilter},
     prelude::__tracing_subscriber_SubscriberExt,
     registry::LookupSpan,
     Layer as _, Registry,
@@ -770,7 +771,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         }
     }
 
-    /// Sets the minimum level for telemetry.  The default is INFO.
+    /// Sets the minimum level of the spans and events this crate exports, as traces, logs, and live metrics.  The default is INFO.
+    ///
+    /// It filters only the layers this crate adds.  The layers of a subscriber passed to [`AppInsights::with_subscriber`] see
+    /// every level their own filters let through.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -808,14 +812,20 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
     /// Sets the subscriber to use for telemetry.  The default is a new subscriber.
     ///
+    /// This crate adds its layers on top of the subscriber, and the minimum level filters only those.  A layer of the subscriber's
+    /// own sees every level unless it has a filter of its own, as the `fmt` layer below does.  A filter that applies to the whole
+    /// subscriber, such as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, filters what this crate exports too.
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
-    /// use tracing_subscriber::Registry;
+    /// use tracing_subscriber::{filter::LevelFilter, fmt, layer::SubscriberExt, Layer};
     ///
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
-    ///     .with_subscriber(tracing_subscriber::registry());
+    ///     .with_subscriber(
+    ///         tracing_subscriber::registry().with(fmt::layer().with_filter(LevelFilter::DEBUG)),
+    ///     );
     /// ```
     pub fn with_subscriber<T>(self, subscriber: T) -> AppInsights<Ready, C, R, T, P, E> {
         AppInsights {
@@ -1389,23 +1399,26 @@ where
         .build()
 }
 
-/// Stacks the span layer, the logs layer, and the level filter on top of the given subscriber.
+/// Stacks the span layer and the logs layer on top of the given subscriber, each with a filter of its own.
 ///
-/// Neither layer sees the spans and events of the export pipeline.
+/// The span layer feeds the trace export and live metrics, and the logs layer feeds the log export.  The minimum level filters
+/// only these two, so the subscriber's own layers still get every span and event their own filters let through.
 fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provider: Option<&SdkLoggerProvider>, minimum_level: LevelFilter) -> Dispatch
 where
     T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 {
     // 0.6 recorded no `target` property on spans, and the tracing-opentelemetry upgrade would add one to every span.
-    let spans = tracer.map(|tracer| {
-        tracing_opentelemetry::layer()
-            .with_tracer(tracer)
-            .with_target(false)
-            .with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target())))
-    });
-    let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(filter_fn(|metadata| !is_from_export_pipeline(metadata.target()))));
+    let spans = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer).with_target(false).with_filter(exported(minimum_level)));
+    let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(exported(minimum_level)));
 
-    Dispatch::new(subscriber.with(spans).with(logs).with(minimum_level))
+    Dispatch::new(subscriber.with(spans).with(logs))
+}
+
+/// The filter of each exporting layer: the spans and events at or above the minimum level, from outside the export pipeline.
+///
+/// The level hint lets `tracing` switch off the spans and events below the minimum level outright when no other layer wants them.
+fn exported(minimum_level: LevelFilter) -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
+    filter_fn(move |metadata| *metadata.level() <= minimum_level && !is_from_export_pipeline(metadata.target())).with_max_level_hint(minimum_level)
 }
 
 /// The crates on the export path, besides the `opentelemetry` ones, that emit `tracing` events, or `log` records that a
@@ -2795,6 +2808,88 @@ mod tests {
         telemetry.shutdown().await.unwrap();
 
         assert!(messages_saying(&client, "background job finished").is_empty());
+    }
+
+    /// Runs `emit` under telemetry with an INFO minimum level, built on an app subscriber whose own layer has no filter, and
+    /// returns what that layer saw.
+    async fn emit_beside_an_app_layer(client: &CapturingClient, should_export_logs: bool, emit: impl FnOnce()) -> Vec<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let app_subscriber = tracing_subscriber::registry().with(TestSubscriberLayer::new(sender));
+        let insights = exporting(client).with_logs(should_export_logs).with_minimum_level(LevelFilter::INFO).with_subscriber(app_subscriber);
+        let (_guard, telemetry) = install(insights);
+
+        emit();
+        telemetry.shutdown().await.unwrap();
+
+        receiver.try_iter().collect()
+    }
+
+    /// Asserts that a DEBUG span and event, below the minimum level, reach the app's own layer but are not exported.
+    async fn assert_debug_reaches_only_the_app_layer(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let seen = emit_beside_an_app_layer(&client, should_export_logs, || {
+            tracing::debug_span!("debug span").in_scope(|| tracing::debug!(name: "debug event", "below the minimum level"));
+        })
+        .await;
+
+        for expected in ["new|debug span", "event|debug event"] {
+            assert!(seen.iter().any(|message| message == expected), "the app layer never saw `{expected}`: {seen:?}");
+        }
+
+        assert!(client.items("RemoteDependency").is_empty(), "{}", client.raw());
+        assert!(messages_saying(&client, "below the minimum level").is_empty(), "{}", client.raw());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_a_debug_event_below_the_minimum_level_reaches_the_app_layer_but_is_not_exported() {
+        assert_debug_reaches_only_the_app_layer(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_logs_a_debug_event_below_the_minimum_level_reaches_the_app_layer_but_is_not_exported() {
+        assert_debug_reaches_only_the_app_layer(false).await;
+    }
+
+    /// Asserts that an INFO span and event, at the minimum level, reach the app's own layer and are exported.
+    async fn assert_info_reaches_the_app_layer_and_the_export(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let seen = emit_beside_an_app_layer(&client, should_export_logs, || {
+            tracing::info_span!("info span").in_scope(|| tracing::info!(name: "info event", "at the minimum level"));
+        })
+        .await;
+
+        for expected in ["new|info span", "event|info event"] {
+            assert!(seen.iter().any(|message| message == expected), "the app layer never saw `{expected}`: {seen:?}");
+        }
+
+        let dependencies = client.items("RemoteDependency");
+        assert_eq!(dependencies.len(), 1, "{dependencies:?}");
+        assert_eq!(dependencies[0]["data"]["baseData"]["name"], "info span");
+        assert_eq!(messages_saying(&client, "at the minimum level").len(), 1, "{}", client.raw());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_an_info_event_reaches_the_app_layer_and_the_export() {
+        assert_info_reaches_the_app_layer_and_the_export(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_logs_an_info_event_reaches_the_app_layer_and_the_export() {
+        assert_info_reaches_the_app_layer_and_the_export(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_filter_on_the_whole_app_subscriber_filters_the_export_too() {
+        let client = CapturingClient::default();
+        let app_subscriber = tracing_subscriber::registry().with(LevelFilter::WARN);
+        let (_guard, telemetry) = install(exporting(&client).with_logs(true).with_minimum_level(LevelFilter::INFO).with_subscriber(app_subscriber));
+
+        tracing::info!("below the app's own level");
+        tracing::warn!("at the app's own level");
+        telemetry.shutdown().await.unwrap();
+
+        assert!(messages_saying(&client, "below the app's own level").is_empty(), "{}", client.raw());
+        assert_eq!(messages_saying(&client, "at the app's own level").len(), 1, "{}", client.raw());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
