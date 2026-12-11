@@ -1729,6 +1729,14 @@ impl<T: SpanProcessor> SpanProcessor for WithOldCodeNames<T> {
     }
 }
 
+/// The [`PanicMessage`] of the build whose subscriber is current on this thread.
+///
+/// A subscriber that is not one of this crate's, or none, gives the default, which sends the least.  The choice is cloned out,
+/// so that the app's redactor never runs inside `tracing`'s lookup of the current subscriber.
+fn current_panic_message() -> PanicMessage {
+    tracing::dispatcher::get_default(|dispatch| dispatch.downcast_ref::<OuterLayer>().map(|layer| layer.panic_message.clone())).unwrap_or_default()
+}
+
 /// Installs a panic hook that emits an `exception` event for every panic, then runs the previous hook.
 ///
 /// The event goes to whichever subscriber is current on the panicking thread, so one hook serves every build, and that build's
@@ -1741,10 +1749,8 @@ fn install_panic_hook() {
         let default_panic = panic::take_hook();
 
         panic::set_hook(Box::new(move |p| {
-            // The build this panic reports to says what of its message to send.  A subscriber that is not one of this crate's
-            // gets the default.
-            let panic_message = tracing::dispatcher::get_default(|dispatch| dispatch.downcast_ref::<OuterLayer>().map(|layer| layer.panic_message.clone())).unwrap_or_default();
-            let payload_string = panic_message.describe(p.payload());
+            // The build this panic reports to says what of its message to send.
+            let payload_string = current_panic_message().describe(p.payload());
             let backtrace = Backtrace::force_capture().to_string();
 
             tracing::event!(
@@ -2829,22 +2835,31 @@ mod tests {
         panic!("the session secret is {secret}")
     }
 
-    /// Asserts that a caught panic whose message is formatted at run time is exported as an exception without that message.
+    /// Asserts that a caught panic whose message is built at run time is exported as an exception without that message: a
+    /// formatted `panic!`, `expect(..)`, and `unwrap()` on an `Err`.
     ///
-    /// Only a message that is a fixed string is exported.  A formatted one can carry anything the app had at hand, so it stays out
-    /// of telemetry.
+    /// By default, only a message that is a fixed string is exported.  One built at run time can carry anything the app had at
+    /// hand, so it stays out of telemetry, even when its words are written in the source, as `expect`'s are.
     async fn assert_formatted_panic_is_exported_without_its_message(should_export_logs: bool) {
         let client = CapturingClient::default();
         let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_logs(should_export_logs));
-        let mut app: Router<()> = Router::new().route("/boom", get(formatted_panicking_handler)).layer(telemetry.layer());
+        let mut app: Router<()> = Router::new()
+            .route("/boom", get(formatted_panicking_handler))
+            .route("/expect", get(expecting_handler))
+            .route("/unwrap", get(unwrapping_handler))
+            .layer(telemetry.layer());
 
-        let (status, _, body) = get_boom(&mut app).await;
+        for uri in ["/boom", "/expect", "/unwrap"] {
+            let (status, _, body) = get_with_body(&mut app, uri).await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!body.contains(PANIC_SECRET), "the panic's message reached the client: {body}");
+        }
+
         telemetry.shutdown().await.unwrap();
 
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!body.contains(PANIC_SECRET), "the panic's message reached the client: {body}");
-        assert_eq!(exceptions_of_type(&client, "PANIC").len(), 1);
-        assert_never_sent(&client, &[PANIC_SECRET]);
+        assert_eq!(panic_messages(&client), ["None", "None", "None"]);
+        assert_never_sent(&client, &[PANIC_SECRET, "the cache is empty"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3515,6 +3530,26 @@ mod tests {
         }
 
         assert!(client.items("Exception").is_empty());
+    }
+
+    #[test]
+    fn without_a_subscriber_of_this_crates_a_panic_sends_only_a_fixed_message() {
+        let under_no_subscriber = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), current_panic_message);
+        let under_a_plain_registry = tracing::subscriber::with_default(tracing_subscriber::registry(), current_panic_message);
+
+        assert!(matches!(under_no_subscriber, PanicMessage::FixedOnly), "{under_no_subscriber:?}");
+        assert!(matches!(under_a_plain_registry, PanicMessage::FixedOnly), "{under_a_plain_registry:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn under_a_build_a_panic_sends_what_the_build_chose() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_panic_message(PanicMessage::Full));
+
+        let chosen = current_panic_message();
+        telemetry.shutdown().await.unwrap();
+
+        assert!(matches!(chosen, PanicMessage::Full), "{chosen:?}");
     }
 
     #[test]
