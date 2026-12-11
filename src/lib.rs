@@ -13,6 +13,7 @@
 //! use axum::http::HeaderName;
 //! use axum_insights::AppInsights;
 //! use axum_insights::AppInsightsError;
+//! use axum_insights::PanicMessage;
 //! use axum_insights::url_mapper;
 //! use tracing_subscriber::filter::LevelFilter;
 //! use std::collections::HashMap;
@@ -65,6 +66,9 @@
 //!     // Sets whether or not to catch panics, and emit a trace for them.  Default is false.  A caught panic answers 500 with
 //!     // `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic's message.
 //!     .with_catch_panic(true)
+//!     // Sets what a caught panic's exception gets of the panic's message.  Default is `PanicMessage::FixedOnly`, which leaves out
+//!     // every message built at run time.  `PanicMessage::redacted(..)` sends every message, through a function of yours first.
+//!     .with_panic_message(PanicMessage::FixedOnly)
 //!     // Sets whether or not to make this telemetry layer a noop.  Default is false.
 //!     .with_noop(true)
 //!     // Sets a function to extract extra fields from the request.  Default is no extra fields.
@@ -144,6 +148,7 @@
 #![warn(rustdoc::broken_intra_doc_links, rust_2018_idioms, clippy::all, missing_docs)]
 
 use std::{
+    any::Any,
     backtrace::Backtrace,
     borrow::Cow,
     collections::HashMap,
@@ -322,6 +327,68 @@ pub struct WithConnectionString;
 /// The state of the [`AppInsights`] builder struct after a connection string and service config have been set.
 pub struct Ready;
 
+/// What a caught panic's exception, and the panic mapper, get of the panic's message.  Set it with
+/// [`AppInsights::with_panic_message`].
+///
+/// A panic's message can carry anything the app had at hand when it panicked, such as a secret or someone's details, and the
+/// exception goes to the app's Application Insights resource, where it is kept.  So the default sends only messages that are
+/// fixed strings, built into the program.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub enum PanicMessage {
+    /// The message, as `Some("...")`, only when it is a fixed string built into the program: `panic!` or `assert!` with a plain
+    /// message and no arguments, `unwrap()` on a `None`, `unreachable!()`, and `todo!()`.  Every other panic gets `None`, among
+    /// them `expect(..)`, `unwrap()` on an `Err`, `assert_eq!`, an index out of bounds, and any message with arguments.  The
+    /// default.
+    #[default]
+    FixedOnly,
+    /// The message of every panic, as the panic built it, such as ``called `Result::unwrap()` on an `Err` value: ...``.  A panic
+    /// whose payload is not a string, as `std::panic::panic_any` can make, gets `Box<dyn Any>`, as Rust's own message says.
+    Full,
+    /// The message of every panic, as [`PanicMessage::Full`] gives it, passed through the app's function first.  Make it with
+    /// [`PanicMessage::redacted`].
+    Redacted(Arc<dyn Fn(&str) -> String + Send + Sync + 'static>),
+}
+
+impl PanicMessage {
+    /// The message of every panic, passed through `redact` before it goes anywhere.
+    ///
+    /// `redact` runs in the panic hook, on the panicking thread, and again before the panic mapper, so it should give the same
+    /// answer for the same message.  It must not panic: a panic inside a panic hook aborts the process.
+    pub fn redacted(redact: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self::Redacted(Arc::new(redact))
+    }
+
+    /// What this choice gives for a panic whose payload is `payload`.
+    fn describe(&self, payload: &(dyn Any + Send)) -> String {
+        match self {
+            Self::FixedOnly => format!("{:?}", payload.downcast_ref::<&str>()),
+            Self::Full => full_message(payload).to_owned(),
+            Self::Redacted(redact) => redact(full_message(payload)),
+        }
+    }
+}
+
+/// The message a panic built, read from its payload: a `&'static str` for a fixed string, and a `String` for one built at run
+/// time.
+fn full_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("Box<dyn Any>")
+}
+
+impl std::fmt::Debug for PanicMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FixedOnly => f.write_str("FixedOnly"),
+            Self::Full => f.write_str("Full"),
+            Self::Redacted(_) => f.write_str("Redacted(..)"),
+        }
+    }
+}
+
 type OptionalPanicMapper<E> = Option<Arc<dyn Fn(String) -> (u16, E) + Send + Sync + 'static>>;
 type OptionalFieldMapper = Option<Arc<dyn Fn(&http::request::Parts) -> HashMap<String, String> + Send + Sync + 'static>>;
 type OptionalSuccessFilter = Option<Arc<dyn Fn(StatusCode) -> bool + Send + Sync + 'static>>;
@@ -342,6 +409,7 @@ pub struct AppInsightsComplete<P, E> {
     is_noop: bool,
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
+    panic_message: PanicMessage,
     success_filter: OptionalSuccessFilter,
     url_mapper: OptionalUrlMapper,
     client_address_header: Option<HeaderName>,
@@ -371,6 +439,7 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     minimum_level: LevelFilter,
     subscriber: Option<U>,
     should_catch_panic: bool,
+    panic_message: PanicMessage,
     is_noop: bool,
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
@@ -397,6 +466,7 @@ impl Default for AppInsights<Base> {
             minimum_level: LevelFilter::INFO,
             subscriber: None,
             should_catch_panic: false,
+            panic_message: PanicMessage::FixedOnly,
             is_noop: false,
             field_mapper: None,
             panic_mapper: None,
@@ -426,6 +496,7 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     minimum_level: LevelFilter,
     subscriber: Option<U>,
     should_catch_panic: bool,
+    panic_message: PanicMessage,
     is_noop: bool,
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
@@ -452,6 +523,7 @@ impl Default for AppInsights<Base> {
             minimum_level: LevelFilter::INFO,
             subscriber: None,
             should_catch_panic: false,
+            panic_message: PanicMessage::FixedOnly,
             is_noop: false,
             field_mapper: None,
             panic_mapper: None,
@@ -488,6 +560,7 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -538,6 +611,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -573,6 +647,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -613,6 +688,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -649,6 +725,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -762,6 +839,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -807,6 +885,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -850,6 +929,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: Some(subscriber),
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -889,6 +969,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -903,11 +984,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// A caught panic is exported as an exception, and answered with a 500 whose JSON body is
     /// `{"status":500,"message":"Internal Server Error"}`.  [`AppInsights::with_panic_mapper`] sets another answer.
     ///
-    /// The exception carries the panic's message, as `Some("...")`, only when that message is a fixed string built into the
-    /// program: `panic!` or `assert!` with a plain message and no arguments, `unwrap()` on a `None`, `unreachable!()`, and
-    /// `todo!()`.  Every other panic is exported with the message `None`, among them `expect(..)`, `unwrap()` on an `Err`,
-    /// `assert_eq!`, an index out of bounds, and any message with arguments: their messages are built at run time, and can carry
-    /// anything the app had at hand.  The body never quotes the message.
+    /// What the exception carries of the panic's message is set by [`AppInsights::with_panic_message`].  By default it carries the
+    /// message only when the message is a fixed string built into the program, and `None` for every other panic, such as
+    /// `unwrap()` on an `Err`, whose message is built at run time and can carry anything the app had at hand.  The body never
+    /// quotes the message.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -933,6 +1013,48 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic,
+            panic_message: self.panic_message,
+            is_noop: self.is_noop,
+            field_mapper: self.field_mapper,
+            panic_mapper: self.panic_mapper,
+            success_filter: self.success_filter,
+            _phantom1: std::marker::PhantomData,
+            _phantom2: std::marker::PhantomData,
+        }
+    }
+
+    /// Sets what a caught panic's exception, and the panic mapper, get of the panic's message, with
+    /// [`AppInsights::with_catch_panic`] on.  The default is [`PanicMessage::FixedOnly`], which leaves out every message built at
+    /// run time.  [`PanicMessage`] says what each choice sends.
+    ///
+    /// ```
+    /// use axum_insights::{AppInsights, PanicMessage, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_catch_panic(true)
+    ///     .with_panic_message(PanicMessage::redacted(|message| {
+    ///         message.replace("hunter2", "[redacted]")
+    ///     }));
+    /// ```
+    pub fn with_panic_message(self, panic_message: PanicMessage) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights {
+            connection_string: self.connection_string,
+            config: self.config,
+            client: self.client,
+            enable_live_metrics: self.enable_live_metrics,
+            enable_logs: self.enable_logs,
+            enable_metrics: self.enable_metrics,
+            shutdown_timeout: self.shutdown_timeout,
+            client_address_header: self.client_address_header,
+            url_mapper: self.url_mapper,
+            sample_rate: self.sample_rate,
+            batch_runtime: self.batch_runtime,
+            minimum_level: self.minimum_level,
+            subscriber: self.subscriber,
+            should_catch_panic: self.should_catch_panic,
+            panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -971,6 +1093,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: should_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -1014,6 +1137,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: Some(Arc::new(field_mapper)),
             panic_mapper: self.panic_mapper,
@@ -1026,9 +1150,9 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets a function that turns a caught panic's message into the status and the JSON body of the response.  The default answers
     /// 500 with `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic.
     ///
-    /// The function gets the panic's message as the exported exception does: `Some("...")` when the message is a fixed string, and
-    /// `None` for every other panic, as [`AppInsights::with_catch_panic`] lists.  Even a fixed string can carry something private,
-    /// so answer with only what the client may see.
+    /// The function gets what the exported exception gets of the panic's message, as [`AppInsights::with_panic_message`] sets it:
+    /// by default, `Some("...")` when the message is a fixed string, and `None` for every other panic.  Even a fixed string can
+    /// carry something private, so answer with only what the client may see.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -1061,6 +1185,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: Some(Arc::new(panic_mapper)),
@@ -1108,6 +1233,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -1223,6 +1349,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             minimum_level: self.minimum_level,
             subscriber: self.subscriber,
             should_catch_panic: self.should_catch_panic,
+            panic_message: self.panic_message,
             is_noop: self.is_noop,
             field_mapper: self.field_mapper,
             panic_mapper: self.panic_mapper,
@@ -1295,6 +1422,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                     is_noop: true,
                     field_mapper: None,
                     panic_mapper: None,
+                    panic_message: PanicMessage::FixedOnly,
                     success_filter: None,
                     url_mapper: None,
                     client_address_header: None,
@@ -1327,8 +1455,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
         // The two arms build different subscriber types, so each is erased into a `Dispatch`.
         let dispatch = match self.subscriber {
-            Some(subscriber) => compose_subscriber(subscriber, tracer, logger_provider.as_ref(), self.minimum_level),
-            None => compose_subscriber(tracing_subscriber::registry(), tracer, logger_provider.as_ref(), self.minimum_level),
+            Some(subscriber) => compose_subscriber(subscriber, tracer, logger_provider.as_ref(), self.minimum_level, self.panic_message.clone()),
+            None => compose_subscriber(tracing_subscriber::registry(), tracer, logger_provider.as_ref(), self.minimum_level, self.panic_message.clone()),
         };
 
         Ok((
@@ -1337,6 +1465,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 is_noop: false,
                 field_mapper: self.field_mapper,
                 panic_mapper: self.panic_mapper,
+                panic_message: self.panic_message,
                 success_filter: self.success_filter,
                 url_mapper: self.url_mapper,
                 client_address_header: self.client_address_header,
@@ -1417,7 +1546,7 @@ where
 /// The span layer feeds the trace export and live metrics, and the logs layer feeds the log export.  The minimum level filters
 /// events only for these two, so the subscriber's own layers still get every event their own filters let through.  Spans are
 /// filtered for every layer, by [`OuterLayer`].
-fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provider: Option<&SdkLoggerProvider>, minimum_level: LevelFilter) -> Dispatch
+fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provider: Option<&SdkLoggerProvider>, minimum_level: LevelFilter, panic_message: PanicMessage) -> Dispatch
 where
     T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
 {
@@ -1425,7 +1554,11 @@ where
     let spans = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer).with_target(false).with_filter(exported(minimum_level)));
     let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(exported(minimum_level)));
 
-    Dispatch::new(subscriber.with(spans).with(logs).with(OuterLayer { minimum_level, inner_hint: None }))
+    Dispatch::new(subscriber.with(spans).with(logs).with(OuterLayer {
+        minimum_level,
+        panic_message,
+        inner_hint: None,
+    }))
 }
 
 /// The layer this crate puts over the whole subscriber, the app's own layers included.
@@ -1433,8 +1566,12 @@ where
 /// It keeps every span below the minimum level from existing, for every layer.  The span layer can't see such a span, so while
 /// one was current, `Span::current()`, and any work handed off with it, would lose its request.  Events pass at every level, so
 /// the app's own layers still get each one their own filters let through.
+///
+/// It also carries the build's [`PanicMessage`] for the panic hook, which is one for the whole process, and so finds the build
+/// it reports to through the subscriber that is current on the panicking thread.
 struct OuterLayer {
     minimum_level: LevelFilter,
+    panic_message: PanicMessage,
     /// The level hint of the stack under this layer, which this layer passes on, since it lets every event through.
     inner_hint: Option<LevelFilter>,
 }
@@ -1578,8 +1715,9 @@ impl<T: SpanProcessor> SpanProcessor for WithOldCodeNames<T> {
 
 /// Installs a panic hook that emits an `exception` event for every panic, then runs the previous hook.
 ///
-/// The event goes to whichever subscriber is current on the panicking thread, so one hook serves every build.
-/// Installing it once per process keeps a second build from reporting each panic twice.
+/// The event goes to whichever subscriber is current on the panicking thread, so one hook serves every build, and that build's
+/// [`PanicMessage`] says what the event carries of the message.  Installing it once per process keeps a second build from
+/// reporting each panic twice.
 fn install_panic_hook() {
     static INSTALL: Once = Once::new();
 
@@ -1587,7 +1725,10 @@ fn install_panic_hook() {
         let default_panic = panic::take_hook();
 
         panic::set_hook(Box::new(move |p| {
-            let payload_string = format!("{:?}", p.payload().downcast_ref::<&str>());
+            // The build this panic reports to says what of its message to send.  A subscriber that is not one of this crate's
+            // gets the default.
+            let panic_message = tracing::dispatcher::get_default(|dispatch| dispatch.downcast_ref::<OuterLayer>().map(|layer| layer.panic_message.clone())).unwrap_or_default();
+            let payload_string = panic_message.describe(p.payload());
             let backtrace = Backtrace::force_capture().to_string();
 
             tracing::event!(
@@ -1740,6 +1881,7 @@ impl<P, E> AppInsightsComplete<P, E> {
             is_noop: self.is_noop,
             field_mapper: self.field_mapper.clone(),
             panic_mapper: self.panic_mapper.clone(),
+            panic_message: self.panic_message.clone(),
             success_filter: self.success_filter.clone(),
             url_mapper: self.url_mapper.clone(),
             client_address_header: self.client_address_header.clone(),
@@ -1888,6 +2030,7 @@ pub struct AppInsightsLayer<P, E> {
     is_noop: bool,
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
+    panic_message: PanicMessage,
     success_filter: OptionalSuccessFilter,
     url_mapper: OptionalUrlMapper,
     client_address_header: Option<HeaderName>,
@@ -1903,6 +2046,7 @@ impl<S, P, E> Layer<S> for AppInsightsLayer<P, E> {
             is_noop: self.is_noop,
             field_mapper: self.field_mapper.clone(),
             panic_mapper: self.panic_mapper.clone(),
+            panic_message: self.panic_message.clone(),
             success_filter: self.success_filter.clone(),
             url_mapper: self.url_mapper.clone(),
             client_address_header: self.client_address_header.clone(),
@@ -1922,6 +2066,7 @@ pub struct AppInsightsMiddleware<S, P, E> {
     is_noop: bool,
     field_mapper: OptionalFieldMapper,
     panic_mapper: OptionalPanicMapper<P>,
+    panic_message: PanicMessage,
     success_filter: OptionalSuccessFilter,
     url_mapper: OptionalUrlMapper,
     client_address_header: Option<HeaderName>,
@@ -1987,6 +2132,7 @@ where
 
         // Clone the panic mapper so that it can be used in the future.
         let panic_mapper = self.panic_mapper.clone();
+        let panic_message = self.panic_message.clone();
         let success_filter = self.success_filter.clone();
 
         // Kick off the request.
@@ -2003,8 +2149,8 @@ where
                     Err(e) => {
                         // Use the given mapper, or the default error, which never quotes the panic.  For now, a feature of this library is to "panic handle".
                         let (status, error_string) = if let Some(panic_mapper) = panic_mapper.as_ref() {
-                            // Get the payload string from the panic (usually the panic message).
-                            let payload_string = format!("{:?}", e.downcast_ref::<&str>());
+                            // The mapper gets what the exported exception gets of the panic's message.
+                            let payload_string = panic_message.describe(&*e);
                             let (status, error) = panic_mapper(payload_string);
 
                             (status, serde_json::to_string(&error).unwrap())
@@ -2601,7 +2747,12 @@ mod tests {
 
     /// Asks the app for `/boom`, and returns the response's status, content type, and body.
     async fn get_boom(app: &mut Router<()>) -> (StatusCode, Option<HeaderValue>, String) {
-        let response = respond(app, Request::builder().uri("/boom").body(Body::empty()).unwrap()).await;
+        get_with_body(app, "/boom").await
+    }
+
+    /// Asks the app for `uri`, and returns the response's status, content type, and body.
+    async fn get_with_body(app: &mut Router<()>, uri: &str) -> (StatusCode, Option<HeaderValue>, String) {
+        let response = respond(app, Request::builder().uri(uri).body(Body::empty()).unwrap()).await;
         let status = response.status();
         let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
         let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -2749,6 +2900,148 @@ mod tests {
         assert!(!body.contains(PANIC_SECRET), "the panic's message reached the client: {body}");
         assert_eq!(exceptions_of_type(&client, "PANIC").len(), 1);
         assert_never_sent(&client, &[PANIC_SECRET]);
+    }
+
+    /// A handler that panics through `expect(..)`, whose message is written in the source but is still built at run time.
+    async fn expecting_handler() -> StatusCode {
+        std::hint::black_box(None::<u8>).expect("the cache is empty");
+
+        StatusCode::OK
+    }
+
+    /// A handler that panics through `unwrap()` on an `Err` holding the secret.
+    async fn unwrapping_handler() -> StatusCode {
+        let result: Result<u8, String> = Err(format!("the session secret is {PANIC_SECRET}"));
+        std::hint::black_box(result).unwrap();
+
+        StatusCode::OK
+    }
+
+    /// The messages of the captured `PANIC` exceptions.
+    fn panic_messages(client: &CapturingClient) -> Vec<String> {
+        exceptions_of_type(client, "PANIC")
+            .iter()
+            .map(|exception| exception["data"]["baseData"]["exceptions"][0]["message"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// Asserts that with the full message on, a caught panic is exported with its message, however the panic built it, and that
+    /// the body still quotes none of it.
+    async fn assert_full_message_is_exported(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_logs(should_export_logs).with_panic_message(PanicMessage::Full));
+        let mut app: Router<()> = Router::new()
+            .route("/format", get(formatted_panicking_handler))
+            .route("/expect", get(expecting_handler))
+            .route("/unwrap", get(unwrapping_handler))
+            .layer(telemetry.layer());
+
+        for uri in ["/format", "/expect", "/unwrap"] {
+            let (status, _, body) = get_with_body(&mut app, uri).await;
+
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body, DEFAULT_PANIC_BODY, "the body of {uri} is not the default");
+        }
+
+        telemetry.shutdown().await.unwrap();
+
+        let messages = panic_messages(&client);
+        assert_eq!(messages.len(), 3, "{messages:?}");
+
+        for expected in [
+            "the session secret is hunter2",
+            "the cache is empty",
+            "called `Result::unwrap()` on an `Err` value: \"the session secret is hunter2\"",
+        ] {
+            assert!(messages.iter().any(|message| message == expected), "no exception says `{expected}`: {messages:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_the_full_message_a_caught_panic_is_exported_with_it() {
+        assert_full_message_is_exported(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_and_the_full_message_a_caught_panic_is_exported_with_it() {
+        assert_full_message_is_exported(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_the_full_message_the_panic_mapper_gets_it() {
+        let client = CapturingClient::default();
+        let insights = exporting(&client)
+            .with_catch_panic(true)
+            .with_panic_message(PanicMessage::Full)
+            .with_panic_mapper(|panic| (500, WebError { status: 500, message: panic }));
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/boom", get(formatted_panicking_handler)).layer(telemetry.layer());
+
+        let (_, _, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        let error: WebError = serde_json::from_str(&body).unwrap_or_else(|error| panic!("the body is not the mapper's ({error}): {body}"));
+        assert_eq!(error.message, "the session secret is hunter2");
+    }
+
+    /// Asserts that with a redacted message, the redaction, and never the raw message, is what the exception and the logs send,
+    /// and what the panic mapper gets.
+    async fn assert_only_the_redaction_leaves(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let insights = exporting(&client)
+            .with_catch_panic(true)
+            .with_logs(should_export_logs)
+            .with_error_type::<WebError>()
+            .with_panic_message(PanicMessage::redacted(|message| message.replace(PANIC_SECRET, "[redacted]")))
+            .with_panic_mapper(|panic| (500, WebError { status: 500, message: panic }));
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/boom", get(formatted_panicking_handler)).layer(telemetry.layer());
+
+        let (status, _, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let error: WebError = serde_json::from_str(&body).unwrap_or_else(|error| panic!("the body is not the mapper's ({error}): {body}"));
+        assert_eq!(error.message, "the session secret is [redacted]");
+
+        assert_eq!(panic_messages(&client), ["the session secret is [redacted]"]);
+        assert_never_sent(&client, &[PANIC_SECRET]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_a_redacted_message_only_the_redaction_leaves() {
+        assert_only_the_redaction_leaves(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_and_a_redacted_message_only_the_redaction_leaves() {
+        assert_only_the_redaction_leaves(true).await;
+    }
+
+    /// Asks a build for `/boom`, which panics with a formatted message, and returns what that build exported.
+    async fn panic_in_a_build_of_its_own(panic_message: PanicMessage) -> CapturingClient {
+        let client = CapturingClient::default();
+        let (guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_panic_message(panic_message));
+        let mut app: Router<()> = Router::new().route("/boom", get(formatted_panicking_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_boom(&mut app).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        telemetry.shutdown().await.unwrap();
+        drop(guard);
+
+        client
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_one_panic_hook_sends_what_each_build_chose() {
+        // The hook is one for the whole process, so each panic has to find the build it reports to, in either order.
+        let full = panic_in_a_build_of_its_own(PanicMessage::Full).await;
+        let fixed_only = panic_in_a_build_of_its_own(PanicMessage::FixedOnly).await;
+        let full_again = panic_in_a_build_of_its_own(PanicMessage::Full).await;
+
+        assert_eq!(panic_messages(&full), ["the session secret is hunter2"]);
+        assert_eq!(panic_messages(&fixed_only), ["None"]);
+        assert_never_sent(&fixed_only, &[PANIC_SECRET]);
+        assert_eq!(panic_messages(&full_again), ["the session secret is hunter2"]);
     }
 
     /// Asserts that an event inside a request is exported once, and belongs to that request.

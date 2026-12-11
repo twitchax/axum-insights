@@ -26,6 +26,7 @@ use axum::Router;
 use axum::http::HeaderName;
 use axum_insights::AppInsights;
 use axum_insights::AppInsightsError;
+use axum_insights::PanicMessage;
 use axum_insights::url_mapper;
 use tracing_subscriber::filter::LevelFilter;
 use std::collections::HashMap;
@@ -78,6 +79,9 @@ let telemetry = AppInsights::default()
     // Sets whether or not to catch panics, and emit a trace for them.  Default is false.  A caught panic answers 500 with
     // `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic's message.
     .with_catch_panic(true)
+    // Sets what a caught panic's exception gets of the panic's message.  Default is `PanicMessage::FixedOnly`, which leaves out
+    // every message built at run time.  `PanicMessage::redacted(..)` sends every message, through a function of yours first.
+    .with_panic_message(PanicMessage::FixedOnly)
     // Sets whether or not to make this telemetry layer a noop.  Default is false.
     .with_noop(true)
     // Sets a function to extract extra fields from the request.  Default is no extra fields.
@@ -267,9 +271,27 @@ Nothing else this library records carries the query string: the route (`http.rou
 * the arguments of a handler you `#[instrument]`, which are recorded on its span (use `#[instrument(skip_all)]`, or `skip(...)`, to leave them out),
 * the fields of your own `tracing` events and spans,
 * the error body of a failed response, and
-* the message of a caught panic, when that message is a fixed string built into the program: `panic!` or `assert!` with a plain message and no
-  arguments, `unwrap()` on a `None`, `unreachable!()`, and `todo!()`.  Every other panic, among them `expect(..)`, `unwrap()` on an `Err`,
-  `assert_eq!`, an index out of bounds, and any message with arguments, is exported with the message `None`.
+* the message of a caught panic, as below.
+
+### Panic messages
+
+With `with_catch_panic(true)`, a caught panic is exported as an exception, and `with_panic_message` sets what the exception carries of the panic's
+message:
+
+* `PanicMessage::FixedOnly`, the default, sends the message only when it is a fixed string built into the program, as `Some("...")`: `panic!` or
+  `assert!` with a plain message and no arguments, `unwrap()` on a `None`, `unreachable!()`, and `todo!()`.  Every other panic is sent as `None`,
+  among them `expect(..)`, `unwrap()` on an `Err`, `assert_eq!`, an index out of bounds, and any message with arguments.
+* `PanicMessage::Full` sends the message of every panic, as the panic built it, such as ``called `Result::unwrap()` on an `Err` value: ...``.  That
+  is what finds a crash, and it is also whatever the code had at hand: `unwrap()` on an `Err` quotes the error, and `panic!("{x}")` quotes `x`,
+  which can be an email address, a token, or someone's details.
+* `PanicMessage::redacted(|message| ...)` sends the message of every panic, through your function first.  An app that handles personal data
+  should choose this over `Full`, and have the function take out what the app must not keep, such as email addresses and tokens: the exception
+  is stored in your Application Insights resource for as long as the resource keeps data, and anyone with access to the resource can read it.
+  The function must not panic, since a panic inside the panic hook aborts the process.
+
+The panic mapper gets the same text the exception does.  The response body never quotes the panic, unless your panic mapper puts the text there.
+This library's panic hook runs the hook that was in place before it, which is Rust's own unless your app set another, and Rust's own prints the
+full message to stderr in every mode, so a platform that collects stderr keeps it too.
 
 ## TLS
 
@@ -290,7 +312,7 @@ With reqwest's `rustls-no-provider` feature instead, install a rustls crypto pro
 
 ## Upgrading to 0.7.1
 
-0.7.1 changes two things that 0.7.0 and 0.6 both did.
+0.7.1 changes two things that 0.7.0 and 0.6 both did, and adds one option.
 
 * **The minimum level filters events only for the export.**  `with_minimum_level` used to filter the whole subscriber, so the layers you passed to
   `with_subscriber`, such as a `fmt` layer that prints to stderr, never saw an event below it.  Now your layers get every event their own filters let
@@ -304,6 +326,9 @@ With reqwest's `rustls-no-provider` feature instead, install a rustls crypto pro
   strict parser refuses.  The panic is still exported as an exception, with its message only when that message is a fixed string built into the
   program, as before.  With `with_error_type`, an error type that parses the new body now exports the 500 with its message, where it used to export
   the error type's default.
+* **Panic messages, by choice.**  `with_panic_message` sets what a caught panic's exception carries of its message.  The default,
+  `PanicMessage::FixedOnly`, sends what 0.7.0 sent, so nothing changes until you choose `PanicMessage::Full`, or `PanicMessage::redacted(..)`
+  for an app that handles personal data.  [Panic messages](#panic-messages) says what each sends.
 
 ## Upgrading from 0.6
 
