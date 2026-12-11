@@ -2616,6 +2616,40 @@ mod tests {
         assert_caught_panic_is_exported_with_its_message(true).await;
     }
 
+    /// A handler that panics with a message formatted at run time, as `unwrap()` on an `Err` holding user data does.
+    async fn formatted_panicking_handler() -> StatusCode {
+        let secret = std::hint::black_box(PANIC_SECRET);
+
+        panic!("the session secret is {secret}")
+    }
+
+    /// Asserts that a caught panic whose message is formatted at run time is exported as an exception without that message.
+    ///
+    /// Only a literal message is exported.  A formatted one can carry anything the app had at hand, so it stays out of telemetry.
+    async fn assert_formatted_panic_is_exported_without_its_message(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_logs(should_export_logs));
+        let mut app: Router<()> = Router::new().route("/boom", get(formatted_panicking_handler)).layer(telemetry.layer());
+
+        let (status, _, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.contains(PANIC_SECRET), "the panic's message reached the client: {body}");
+        assert_eq!(exceptions_of_type(&client, "PANIC").len(), 1);
+        assert_never_sent(&client, &[PANIC_SECRET]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caught_panic_with_a_formatted_message_is_exported_without_it() {
+        assert_formatted_panic_is_exported_without_its_message(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_a_caught_panic_with_a_formatted_message_is_exported_without_it() {
+        assert_formatted_panic_is_exported_without_its_message(true).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_an_error_type_a_caught_panic_exports_its_500_with_the_default_message() {
         let client = CapturingClient::default();
