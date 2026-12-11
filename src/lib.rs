@@ -333,7 +333,7 @@ pub struct Ready;
 /// A panic's message can carry anything the app had at hand when it panicked, such as a secret or someone's details, and the
 /// exception goes to the app's Application Insights resource, where it is kept.  So the default sends only messages that are
 /// fixed strings, built into the program.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub enum PanicMessage {
     /// The message, as `Some("...")`, only when it is a fixed string built into the program: `panic!` or `assert!` with a plain
@@ -347,7 +347,33 @@ pub enum PanicMessage {
     Full,
     /// The message of every panic, as [`PanicMessage::Full`] gives it, passed through the app's function first.  Make it with
     /// [`PanicMessage::redacted`].
-    Redacted(Arc<dyn Fn(&str) -> String + Send + Sync + 'static>),
+    Redacted(PanicRedactor),
+}
+
+/// The app's function that [`PanicMessage::Redacted`] passes each panic's message through.  Only [`PanicMessage::redacted`]
+/// makes one.
+#[derive(Clone)]
+pub struct PanicRedactor(
+    // Private, so that what the function takes and holds can change without breaking an app.  Neither of these compiles:
+    //
+    /// ```compile_fail,E0308
+    /// use std::sync::Arc;
+    ///
+    /// let redacted = axum_insights::PanicMessage::Redacted(Arc::new(|message: &str| message.to_owned()));
+    /// ```
+    ///
+    /// ```compile_fail,E0603
+    /// use std::sync::Arc;
+    ///
+    /// let redactor = axum_insights::PanicRedactor(Arc::new(|message: &str| message.to_owned()));
+    /// ```
+    Arc<dyn Fn(&str) -> String + Send + Sync + 'static>,
+);
+
+impl std::fmt::Debug for PanicRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PanicRedactor(..)")
+    }
 }
 
 impl PanicMessage {
@@ -356,7 +382,7 @@ impl PanicMessage {
     /// `redact` runs in the panic hook, on the panicking thread, and again before the panic mapper, so it should give the same
     /// answer for the same message.  It must not panic: a panic inside a panic hook aborts the process.
     pub fn redacted(redact: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
-        Self::Redacted(Arc::new(redact))
+        Self::Redacted(PanicRedactor(Arc::new(redact)))
     }
 
     /// What this choice gives for a panic whose payload is `payload`.
@@ -364,7 +390,7 @@ impl PanicMessage {
         match self {
             Self::FixedOnly => format!("{:?}", payload.downcast_ref::<&str>()),
             Self::Full => full_message(payload).to_owned(),
-            Self::Redacted(redact) => redact(full_message(payload)),
+            Self::Redacted(PanicRedactor(redact)) => redact(full_message(payload)),
         }
     }
 }
@@ -377,16 +403,6 @@ fn full_message(payload: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("Box<dyn Any>")
-}
-
-impl std::fmt::Debug for PanicMessage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::FixedOnly => f.write_str("FixedOnly"),
-            Self::Full => f.write_str("Full"),
-            Self::Redacted(_) => f.write_str("Redacted(..)"),
-        }
-    }
 }
 
 type OptionalPanicMapper<E> = Option<Arc<dyn Fn(String) -> (u16, E) + Send + Sync + 'static>>;
