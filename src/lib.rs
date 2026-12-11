@@ -61,7 +61,8 @@
 //!     .with_subscriber(tracing_subscriber::registry())
 //!     // Sets the runtime to use for telemetry.  Default is Tokio.
 //!     .with_runtime(opentelemetry_sdk::runtime::Tokio)
-//!     // Sets whether or not to catch panics, and emit a trace for them.  Default is false.
+//!     // Sets whether or not to catch panics, and emit a trace for them.  Default is false.  A caught panic answers 500 with
+//!     // `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic's message.
 //!     .with_catch_panic(true)
 //!     // Sets whether or not to make this telemetry layer a noop.  Default is false.
 //!     .with_noop(true)
@@ -71,9 +72,10 @@
 //!         map.insert("extra_field".to_owned(), "extra_value".to_owned());
 //!         map
 //!     })
-//!     // Sets a function to extract extra fields from a panic.  Default is a default error.
-//!     .with_panic_mapper(|panic| {
-//!         (500, WebError { message: panic })
+//!     // Sets a function that turns a caught panic's message into the response's status and JSON body.  Default is the error above.
+//!     // The message can carry anything, so answer with what the client may see.
+//!     .with_panic_mapper(|_panic| {
+//!         (500, WebError { message: "Unexpected error.".into() })
 //!     })
 //!     // Sets a function to determine the success-iness of a status.  Default is (100 - 399 => true).
 //!     .with_success_filter(|status| {
@@ -881,6 +883,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
     /// Sets whether or not to catch panics, and emit a trace for them.  The default is false.
     ///
+    /// A caught panic is exported as an exception, its message included, and answered with a 500 whose JSON body is
+    /// `{"status":500,"message":"Internal Server Error"}`.  The body never quotes the panic's message, which can carry anything.
+    /// [`AppInsights::with_panic_mapper`] sets another answer.
+    ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
     ///
@@ -995,7 +1001,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         }
     }
 
-    /// Sets a function to extract extra fields from a panic.  The default is a default error.
+    /// Sets a function that turns a caught panic's message into the status and the JSON body of the response.  The default answers
+    /// 500 with `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic.
+    ///
+    /// The function gets the panic's message, which can carry anything, such as a secret or someone's details, so answer with
+    /// only what the client may see.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -1007,7 +1017,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// let i = AppInsights::default()
     ///     .with_connection_string(None)
     ///     .with_service_config("namespace", "name", "servername")
-    ///     .with_panic_mapper(|panic| (500, WebError { message: panic }));
+    ///     .with_panic_mapper(|_panic| (500, WebError { message: "Unexpected error.".into() }));
     /// ```
     pub fn with_panic_mapper<F, T>(self, panic_mapper: F) -> AppInsights<Ready, C, R, U, T, E>
     where
@@ -1939,26 +1949,15 @@ where
                 let response = match response {
                     Ok(response) => response,
                     Err(e) => {
-                        // Get the payload string from the panic (usually the panic message).
-                        let payload_string = format!("{:?}", e.downcast_ref::<&str>());
-
-                        // Use the given mapper, or create a default error.  For now, a feature of this library is to "panic handle".
+                        // Use the given mapper, or the default error, which never quotes the panic.  For now, a feature of this library is to "panic handle".
                         let (status, error_string) = if let Some(panic_mapper) = panic_mapper.as_ref() {
-                            let (status, error) = panic_mapper(payload_string.clone());
+                            // Get the payload string from the panic (usually the panic message).
+                            let payload_string = format!("{:?}", e.downcast_ref::<&str>());
+                            let (status, error) = panic_mapper(payload_string);
 
                             (status, serde_json::to_string(&error).unwrap())
                         } else {
-                            (
-                                500,
-                                format!(
-                                    r#"{{
-                                    "status": 500,
-                                    "message": "A panic occurred: {}.",
-                                }}"#,
-                                    payload_string
-                                )
-                                .to_string(),
-                            )
+                            default_panic_response()
                         };
 
                         // Build a response for the error in the panic case.
@@ -2029,6 +2028,16 @@ where
     }
 }
 
+/// The status and body a caught panic answers with when no panic mapper is set: `{"status":500,"message":"Internal Server Error"}`.
+///
+/// The body never quotes the panic, whose message can carry anything, such as a secret or someone's details.  The panic hook
+/// still exports the message, to the app's own Application Insights resource.
+fn default_panic_response() -> (u16, String) {
+    let status = StatusCode::INTERNAL_SERVER_ERROR.as_u16();
+
+    (status, serde_json::json!({ "status": status, "message": "Internal Server Error" }).to_string())
+}
+
 /// Reads the client's IP address from the value of the client address header.
 ///
 /// The first entry of a comma-separated list is the client.  It is an IP address, with or without a port, or, in an RFC 7239
@@ -2079,7 +2088,7 @@ mod tests {
     use std::sync::mpsc::Sender;
 
     use axum::{response::IntoResponse, routing::get, Router};
-    use http::StatusCode;
+    use http::{HeaderValue, StatusCode};
     use serde::Deserialize;
     use tracing::{span, Subscriber};
     use tracing_subscriber::Layer;
@@ -2375,7 +2384,12 @@ mod tests {
 
     /// Sends the request through the app, and returns the response status.
     async fn send(app: &mut Router<()>, request: Request<Body>) -> StatusCode {
-        <axum::Router as tower::ServiceExt<Request<Body>>>::ready(app).await.unwrap().call(request).await.unwrap().status()
+        respond(app, request).await.status()
+    }
+
+    /// Sends the request through the app, and returns the response.
+    async fn respond(app: &mut Router<()>, request: Request<Body>) -> Response {
+        <axum::Router as tower::ServiceExt<Request<Body>>>::ready(app).await.unwrap().call(request).await.unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2526,6 +2540,86 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_logs_a_caught_panic_is_exported_as_an_exception() {
         assert_caught_panic_is_exported_once(true).await;
+    }
+
+    /// Part of the message `secret_panicking_handler` panics with, standing in for anything private a panic message can carry.
+    const PANIC_SECRET: &str = "hunter2";
+
+    /// A handler whose panic message carries something private.
+    async fn secret_panicking_handler() -> StatusCode {
+        panic!("the session secret is hunter2")
+    }
+
+    /// Asks the app for `/boom`, and returns the response's status, content type, and body.
+    async fn get_boom(app: &mut Router<()>) -> (StatusCode, Option<HeaderValue>, String) {
+        let response = respond(app, Request::builder().uri("/boom").body(Body::empty()).unwrap()).await;
+        let status = response.status();
+        let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+
+        (status, content_type, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn by_default_a_caught_panic_answers_500_in_json_that_never_quotes_the_panic() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true));
+        let mut app: Router<()> = Router::new().route("/boom", get(secret_panicking_handler)).layer(telemetry.layer());
+
+        let (status, content_type, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(content_type.as_ref().map(HeaderValue::as_bytes), Some(&b"application/json"[..]));
+        assert!(!body.contains(PANIC_SECRET), "the panic's message reached the client: {body}");
+
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|error| panic!("the body is not JSON ({error}): {body}"));
+        assert_eq!(json, serde_json::json!({ "status": 500, "message": "Internal Server Error" }));
+    }
+
+    /// Asserts that a caught panic answered with the default body is still exported with its message.
+    async fn assert_caught_panic_is_exported_with_its_message(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_logs(should_export_logs));
+        let mut app: Router<()> = Router::new().route("/boom", get(secret_panicking_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_boom(&mut app).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        telemetry.shutdown().await.unwrap();
+
+        let panics = exceptions_of_type(&client, "PANIC");
+        assert_eq!(panics.len(), 1);
+
+        let message = panics[0]["data"]["baseData"]["exceptions"][0]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(PANIC_SECRET), "{message}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn by_default_a_caught_panic_is_still_exported_with_its_message() {
+        assert_caught_panic_is_exported_with_its_message(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_a_caught_panic_is_still_exported_with_its_message() {
+        assert_caught_panic_is_exported_with_its_message(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_mapper_still_sets_the_answer_to_a_caught_panic() {
+        let client = CapturingClient::default();
+        let insights = exporting(&client).with_catch_panic(true).with_panic_mapper(|panic| (503, WebError { status: 503, message: panic }));
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/boom", get(secret_panicking_handler)).layer(telemetry.layer());
+
+        let (status, content_type, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(content_type.as_ref().map(HeaderValue::as_bytes), Some(&b"application/json"[..]));
+
+        // The mapper still gets the panic's message, and what it returns is the body.
+        let error: WebError = serde_json::from_str(&body).unwrap_or_else(|error| panic!("the body is not the mapper's ({error}): {body}"));
+        assert_eq!(error.status, 503);
+        assert!(error.message.contains(PANIC_SECRET), "{body}");
     }
 
     /// Asserts that an event inside a request is exported once, and belongs to that request.

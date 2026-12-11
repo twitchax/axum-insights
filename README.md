@@ -74,7 +74,8 @@ let telemetry = AppInsights::default()
     .with_subscriber(tracing_subscriber::registry())
     // Sets the runtime to use for telemetry.  Default is Tokio.
     .with_runtime(opentelemetry_sdk::runtime::Tokio)
-    // Sets whether or not to catch panics, and emit a trace for them.  Default is false.
+    // Sets whether or not to catch panics, and emit a trace for them.  Default is false.  A caught panic answers 500 with
+    // `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic's message.
     .with_catch_panic(true)
     // Sets whether or not to make this telemetry layer a noop.  Default is false.
     .with_noop(true)
@@ -84,9 +85,10 @@ let telemetry = AppInsights::default()
         map.insert("extra_field".to_owned(), "extra_value".to_owned());
         map
     })
-    // Sets a function to extract extra fields from a panic.  Default is a default error.
-    .with_panic_mapper(|panic| {
-        (500, WebError { message: panic })
+    // Sets a function that turns a caught panic's message into the response's status and JSON body.  Default is the error above.
+    // The message can carry anything, so answer with what the client may see.
+    .with_panic_mapper(|_panic| {
+        (500, WebError { message: "Unexpected error.".into() })
     })
     // Sets a function to determine the success-iness of a status.  Default is (100 - 399 => true).
     .with_success_filter(|status| {
