@@ -893,9 +893,12 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
     /// Sets whether or not to catch panics, and emit a trace for them.  The default is false.
     ///
-    /// A caught panic is exported as an exception, its message included, and answered with a 500 whose JSON body is
-    /// `{"status":500,"message":"Internal Server Error"}`.  The body never quotes the panic's message, which can carry anything.
-    /// [`AppInsights::with_panic_mapper`] sets another answer.
+    /// A caught panic is exported as an exception, and answered with a 500 whose JSON body is
+    /// `{"status":500,"message":"Internal Server Error"}`.  [`AppInsights::with_panic_mapper`] sets another answer.
+    ///
+    /// The exception carries the panic's message only when it is a literal, such as `panic!("the cache is empty")`.  A message
+    /// formatted at run time, such as the one `unwrap()` on an `Err` gives, can carry anything the app had at hand, so it is left
+    /// out.  The body never quotes the message.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -1014,8 +1017,8 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets a function that turns a caught panic's message into the status and the JSON body of the response.  The default answers
     /// 500 with `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic.
     ///
-    /// The function gets the panic's message, which can carry anything, such as a secret or someone's details, so answer with
-    /// only what the client may see.
+    /// The function gets the panic's message as the exported exception does: `Some("...")` for a literal message, and `None` for
+    /// one formatted at run time.  Even a literal message can carry something private, so answer with only what the client may see.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -2044,7 +2047,7 @@ where
 /// The status and body a caught panic answers with when no panic mapper is set: `{"status":500,"message":"Internal Server Error"}`.
 ///
 /// The body never quotes the panic, whose message can carry anything, such as a secret or someone's details.  The panic hook
-/// still exports the message, to the app's own Application Insights resource.
+/// still exports a literal message, to the app's own Application Insights resource.
 fn default_panic_response() -> (u16, String) {
     let status = StatusCode::INTERNAL_SERVER_ERROR.as_u16();
 

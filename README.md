@@ -266,7 +266,8 @@ Nothing else this library records carries the query string: the route (`http.rou
 * the fields your `with_field_mapper` function returns,
 * the arguments of a handler you `#[instrument]`, which are recorded on its span (use `#[instrument(skip_all)]`, or `skip(...)`, to leave them out),
 * the fields of your own `tracing` events and spans, and
-* the message of a caught panic, and the error body of a failed response.
+* the message of a caught panic when it is a literal (a message formatted at run time, such as `unwrap()` on an `Err` gives, is never exported), and
+  the error body of a failed response.
 
 ## TLS
 
@@ -296,8 +297,9 @@ With reqwest's `rustls-no-provider` feature instead, install a rustls crypto pro
   such as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, still filters the export too.  Without layers of your own, nothing changes.
 * **A caught panic's answer.**  Without a panic mapper, a caught panic answers 500 with `{"status":500,"message":"Internal Server Error"}`, as
   `application/json`.  0.7.0 and 0.6 put the panic's message in the body, as `A panic occurred: Some("...").`, in JSON with a trailing comma that a
-  strict parser refuses.  The panic is still exported as an exception with its message.  With `with_error_type`, an error type that parses the new
-  body now exports the 500 with its message, where it used to export the error type's default.
+  strict parser refuses.  The panic is still exported as an exception, with its message when the message is a literal, and without it when it was
+  formatted at run time, as before.  With `with_error_type`, an error type that parses the new body now exports the 500 with its message, where it
+  used to export the error type's default.
 
 ## Upgrading from 0.6
 
