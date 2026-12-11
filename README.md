@@ -285,6 +285,20 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 With reqwest's `rustls-no-provider` feature instead, install a rustls crypto provider, such as `rustls::crypto::ring::default_provider().install_default()`, before
 `AppInsights::default()` builds the client.  ring needs a C compiler too, but no CMake.  Without a TLS backend, nothing is sent, since Application Insights only accepts HTTPS.
 
+## Upgrading to 0.7.1
+
+0.7.1 changes two things that 0.7.0 and 0.6 both did.
+
+* **The minimum level filters only what this crate exports.**  `with_minimum_level` used to filter the whole subscriber, so the layers you passed to
+  `with_subscriber`, such as a `fmt` layer that prints to stderr, never saw anything below it.  Now it filters only the traces, logs, and live metrics
+  this crate sends, and your layers see every level their own filters let through.  A layer with no filter of its own now gets DEBUG and TRACE too,
+  from every crate, so give it one, such as `fmt::layer().with_filter(LevelFilter::INFO)` or an `EnvFilter`.  A filter over your whole subscriber,
+  such as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, still filters the export too.  Without layers of your own, nothing changes.
+* **A caught panic's answer.**  Without a panic mapper, a caught panic answers 500 with `{"status":500,"message":"Internal Server Error"}`, as
+  `application/json`.  0.7.0 and 0.6 put the panic's message in the body, as `A panic occurred: Some("...").`, in JSON with a trailing comma that a
+  strict parser refuses.  The panic is still exported as an exception with its message.  With `with_error_type`, an error type that parses the new
+  body now exports the 500 with its message, where it used to export the error type's default.
+
 ## Upgrading from 0.6
 
 The new options are off by default, but the upgrade itself changes a few things.
