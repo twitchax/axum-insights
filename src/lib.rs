@@ -903,9 +903,11 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// A caught panic is exported as an exception, and answered with a 500 whose JSON body is
     /// `{"status":500,"message":"Internal Server Error"}`.  [`AppInsights::with_panic_mapper`] sets another answer.
     ///
-    /// The exception carries the panic's message only when it is a literal, such as `panic!("the cache is empty")`.  A message
-    /// formatted at run time, such as the one `unwrap()` on an `Err` gives, can carry anything the app had at hand, so it is left
-    /// out.  The body never quotes the message.
+    /// The exception carries the panic's message, as `Some("...")`, only when that message is a fixed string built into the
+    /// program: `panic!` or `assert!` with a plain message and no arguments, `unwrap()` on a `None`, `unreachable!()`, and
+    /// `todo!()`.  Every other panic is exported with the message `None`, among them `expect(..)`, `unwrap()` on an `Err`,
+    /// `assert_eq!`, an index out of bounds, and any message with arguments: their messages are built at run time, and can carry
+    /// anything the app had at hand.  The body never quotes the message.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -1024,8 +1026,9 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// Sets a function that turns a caught panic's message into the status and the JSON body of the response.  The default answers
     /// 500 with `{"status":500,"message":"Internal Server Error"}`, which never quotes the panic.
     ///
-    /// The function gets the panic's message as the exported exception does: `Some("...")` for a literal message, and `None` for
-    /// one formatted at run time.  Even a literal message can carry something private, so answer with only what the client may see.
+    /// The function gets the panic's message as the exported exception does: `Some("...")` when the message is a fixed string, and
+    /// `None` for every other panic, as [`AppInsights::with_catch_panic`] lists.  Even a fixed string can carry something private,
+    /// so answer with only what the client may see.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -2081,7 +2084,7 @@ where
 ///
 /// A fixed string, so its bytes are exactly the ones the docs quote, whatever `serde_json` features the app's dependency tree
 /// turns on.  It never quotes the panic, whose message can carry anything, such as a secret or someone's details.  The panic
-/// hook still exports a literal message, to the app's own Application Insights resource.
+/// hook still exports the panic, to the app's own Application Insights resource.
 const DEFAULT_PANIC_BODY: &str = r#"{"status":500,"message":"Internal Server Error"}"#;
 
 /// Reads the client's IP address from the value of the client address header.
@@ -2661,7 +2664,8 @@ mod tests {
 
     /// Asserts that a caught panic whose message is formatted at run time is exported as an exception without that message.
     ///
-    /// Only a literal message is exported.  A formatted one can carry anything the app had at hand, so it stays out of telemetry.
+    /// Only a message that is a fixed string is exported.  A formatted one can carry anything the app had at hand, so it stays out
+    /// of telemetry.
     async fn assert_formatted_panic_is_exported_without_its_message(should_export_logs: bool) {
         let client = CapturingClient::default();
         let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_logs(should_export_logs));
