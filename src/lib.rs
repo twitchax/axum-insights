@@ -2727,6 +2727,26 @@ mod tests {
         assert!(error.message.contains(PANIC_SECRET), "{body}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mapper_that_quotes_a_formatted_panic_still_exports_none_of_it() {
+        let client = CapturingClient::default();
+        let insights = exporting(&client)
+            .with_catch_panic(true)
+            .with_error_type::<WebError>()
+            .with_panic_mapper(|panic| (500, WebError { status: 500, message: panic }));
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/boom", get(formatted_panicking_handler)).layer(telemetry.layer());
+
+        let (status, _, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        // The mapper gets what the exception gets, and the 500 exports the mapper's body, so the formatted text reaches neither.
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.contains(PANIC_SECRET), "the panic's message reached the client: {body}");
+        assert_eq!(exceptions_of_type(&client, "PANIC").len(), 1);
+        assert_never_sent(&client, &[PANIC_SECRET]);
+    }
+
     /// Asserts that an event inside a request is exported once, and belongs to that request.
     async fn assert_in_span_event_is_exported_once(should_export_logs: bool) {
         let client = CapturingClient::default();
