@@ -2006,7 +2006,7 @@ where
 
                             (status, serde_json::to_string(&error).unwrap())
                         } else {
-                            default_panic_response()
+                            (StatusCode::INTERNAL_SERVER_ERROR.as_u16(), DEFAULT_PANIC_BODY.to_owned())
                         };
 
                         // Build a response for the error in the panic case.
@@ -2077,15 +2077,12 @@ where
     }
 }
 
-/// The status and body a caught panic answers with when no panic mapper is set: `{"status":500,"message":"Internal Server Error"}`.
+/// The body of the 500 a caught panic answers with when no panic mapper is set.
 ///
-/// The body never quotes the panic, whose message can carry anything, such as a secret or someone's details.  The panic hook
-/// still exports a literal message, to the app's own Application Insights resource.
-fn default_panic_response() -> (u16, String) {
-    let status = StatusCode::INTERNAL_SERVER_ERROR.as_u16();
-
-    (status, serde_json::json!({ "status": status, "message": "Internal Server Error" }).to_string())
-}
+/// A fixed string, so its bytes are exactly the ones the docs quote, whatever `serde_json` features the app's dependency tree
+/// turns on.  It never quotes the panic, whose message can carry anything, such as a secret or someone's details.  The panic
+/// hook still exports a literal message, to the app's own Application Insights resource.
+const DEFAULT_PANIC_BODY: &str = r#"{"status":500,"message":"Internal Server Error"}"#;
 
 /// Reads the client's IP address from the value of the client address header.
 ///
@@ -2624,6 +2621,9 @@ mod tests {
 
         let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|error| panic!("the body is not JSON ({error}): {body}"));
         assert_eq!(json, serde_json::json!({ "status": 500, "message": "Internal Server Error" }));
+
+        // The exact bytes the docs quote, whatever serde_json features the app's dependency tree turns on.
+        assert_eq!(body, r#"{"status":500,"message":"Internal Server Error"}"#);
     }
 
     /// Asserts that a caught panic answered with the default body is still exported with its message.
