@@ -68,8 +68,8 @@ let telemetry = AppInsights::default()
     .with_shutdown_timeout(Duration::from_secs(3))
     // Sets the sample rate for telemetry.  Default is 1.0.
     .with_sample_rate(1.0)
-    // Sets the minimum level of the spans and events this crate exports.  Default is INFO.  The layers of your own subscriber
-    // keep their own filters.
+    // Sets the minimum level of the spans and events this crate exports.  Default is INFO.  It filters spans for every layer,
+    // and events only for the export: the layers of your own subscriber get every event their own filters let through.
     .with_minimum_level(LevelFilter::INFO)
     // Sets the subscriber to use for telemetry.  Default is a new subscriber.
     .with_subscriber(tracing_subscriber::registry())
@@ -290,11 +290,13 @@ With reqwest's `rustls-no-provider` feature instead, install a rustls crypto pro
 
 0.7.1 changes two things that 0.7.0 and 0.6 both did.
 
-* **The minimum level filters only what this crate exports.**  `with_minimum_level` used to filter the whole subscriber, so the layers you passed to
-  `with_subscriber`, such as a `fmt` layer that prints to stderr, never saw anything below it.  Now it filters only the traces, logs, and live metrics
-  this crate sends, and your layers see every level their own filters let through.  A layer with no filter of its own now gets DEBUG and TRACE too,
-  from every crate, so give it one, such as `fmt::layer().with_filter(LevelFilter::INFO)` or an `EnvFilter`.  A filter over your whole subscriber,
-  such as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, still filters the export too.  Without layers of your own, nothing changes.
+* **The minimum level filters events only for the export.**  `with_minimum_level` used to filter the whole subscriber, so the layers you passed to
+  `with_subscriber`, such as a `fmt` layer that prints to stderr, never saw an event below it.  Now your layers get every event their own filters let
+  through, and only the export leaves out the events below the minimum level.  A layer with no filter of its own now gets DEBUG and TRACE events too,
+  from every crate, so give it one, such as `fmt::layer().with_filter(LevelFilter::INFO)` or an `EnvFilter`.  Spans are filtered for every layer, as
+  before: a span below the minimum level never exists, so `Span::current()` is always a span the export knows, and your layers don't see DEBUG
+  spans either.  A filter over your whole subscriber, such as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, still filters the export too.
+  Without layers of your own, nothing changes.
 * **A caught panic's answer.**  Without a panic mapper, a caught panic answers 500 with `{"status":500,"message":"Internal Server Error"}`, as
   `application/json`.  0.7.0 and 0.6 put the panic's message in the body, as `A panic occurred: Some("...").`, in JSON with a trailing comma that a
   strict parser refuses.  The panic is still exported as an exception, with its message when the message is a literal, and without it when it was

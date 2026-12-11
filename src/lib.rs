@@ -55,8 +55,8 @@
 //!     .with_shutdown_timeout(Duration::from_secs(3))
 //!     // Sets the sample rate for telemetry.  Default is 1.0.
 //!     .with_sample_rate(1.0)
-//!     // Sets the minimum level of the spans and events this crate exports.  Default is INFO.  The layers of your own subscriber
-//!     // keep their own filters.
+//!     // Sets the minimum level of the spans and events this crate exports.  Default is INFO.  It filters spans for every layer,
+//!     // and events only for the export: the layers of your own subscriber get every event their own filters let through.
 //!     .with_minimum_level(LevelFilter::INFO)
 //!     // Sets the subscriber to use for telemetry.  Default is a new subscriber.
 //!     .with_subscriber(tracing_subscriber::registry())
@@ -773,8 +773,14 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
     /// Sets the minimum level of the spans and events this crate exports, as traces, logs, and live metrics.  The default is INFO.
     ///
-    /// It filters only the layers this crate adds.  The layers of a subscriber passed to [`AppInsights::with_subscriber`] see
-    /// every level their own filters let through.
+    /// It filters spans for every layer, and events only for the export.
+    ///
+    /// * A span below the minimum level never exists, for this crate's layers or the app's own, so `Span::current()` is always a
+    ///   span the export knows, and work handed off with it, such as with `in_current_span`, keeps its request.
+    /// * An event below the minimum level is left out of the export, but still reaches the layers of a subscriber passed to
+    ///   [`AppInsights::with_subscriber`], as far as their own filters let it.
+    ///
+    /// Requests are exported at INFO, so a minimum level above INFO exports no requests, and live metrics shows no request rates.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -812,9 +818,10 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
 
     /// Sets the subscriber to use for telemetry.  The default is a new subscriber.
     ///
-    /// This crate adds its layers on top of the subscriber, and the minimum level filters only those.  A layer of the subscriber's
-    /// own sees every level unless it has a filter of its own, as the `fmt` layer below does.  A filter that applies to the whole
-    /// subscriber, such as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, filters what this crate exports too.
+    /// This crate adds its layers on top of the subscriber.  The minimum level filters spans for every layer, and events only for
+    /// this crate's own: a layer of the subscriber's own gets every event, at every level, unless it has a filter of its own, as
+    /// the `fmt` layer below does, but never a span below the minimum level.  A filter that applies to the whole subscriber, such
+    /// as a `LevelFilter` or an `EnvFilter` added with `.with(..)`, filters what this crate exports too.
     ///
     /// ```
     /// use axum_insights::{AppInsights, Ready};
@@ -1405,7 +1412,8 @@ where
 /// Stacks the span layer and the logs layer on top of the given subscriber, each with a filter of its own.
 ///
 /// The span layer feeds the trace export and live metrics, and the logs layer feeds the log export.  The minimum level filters
-/// only these two, so the subscriber's own layers still get every span and event their own filters let through.
+/// events only for these two, so the subscriber's own layers still get every event their own filters let through.  Spans are
+/// filtered for every layer, by [`OuterLayer`].
 fn compose_subscriber<T>(subscriber: T, tracer: Option<SdkTracer>, logger_provider: Option<&SdkLoggerProvider>, minimum_level: LevelFilter) -> Dispatch
 where
     T: Subscriber + for<'span> LookupSpan<'span> + Send + Sync + 'static,
@@ -1414,7 +1422,32 @@ where
     let spans = tracer.map(|tracer| tracing_opentelemetry::layer().with_tracer(tracer).with_target(false).with_filter(exported(minimum_level)));
     let logs = logger_provider.map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(exported(minimum_level)));
 
-    Dispatch::new(subscriber.with(spans).with(logs))
+    Dispatch::new(subscriber.with(spans).with(logs).with(OuterLayer { minimum_level, inner_hint: None }))
+}
+
+/// The layer this crate puts over the whole subscriber, the app's own layers included.
+///
+/// It keeps every span below the minimum level from existing, for every layer.  The span layer can't see such a span, so while
+/// one was current, `Span::current()`, and any work handed off with it, would lose its request.  Events pass at every level, so
+/// the app's own layers still get each one their own filters let through.
+struct OuterLayer {
+    minimum_level: LevelFilter,
+    /// The level hint of the stack under this layer, which this layer passes on, since it lets every event through.
+    inner_hint: Option<LevelFilter>,
+}
+
+impl<S: Subscriber> tracing_subscriber::Layer<S> for OuterLayer {
+    fn on_layer(&mut self, subscriber: &mut S) {
+        self.inner_hint = subscriber.max_level_hint();
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) -> bool {
+        !metadata.is_span() || *metadata.level() <= self.minimum_level
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.inner_hint
+    }
 }
 
 /// The filter of each exporting layer: the spans and events at or above the minimum level, from outside the export pipeline.
@@ -2106,7 +2139,7 @@ mod tests {
     use axum::{response::IntoResponse, routing::get, Router};
     use http::{HeaderValue, StatusCode};
     use serde::Deserialize;
-    use tracing::{span, Subscriber};
+    use tracing::{instrument::WithSubscriber, span, Subscriber};
     use tracing_subscriber::Layer;
 
     use super::*;
@@ -2883,7 +2916,8 @@ mod tests {
         receiver.try_iter().collect()
     }
 
-    /// Asserts that a DEBUG span and event, below the minimum level, reach the app's own layer but are not exported.
+    /// Asserts that a DEBUG event, below the minimum level, reaches the app's own layer but is not exported, and that a DEBUG span
+    /// reaches no layer at all.
     async fn assert_debug_reaches_only_the_app_layer(should_export_logs: bool) {
         let client = CapturingClient::default();
         let seen = emit_beside_an_app_layer(&client, should_export_logs, || {
@@ -2891,9 +2925,10 @@ mod tests {
         })
         .await;
 
-        for expected in ["new|debug span", "event|debug event"] {
-            assert!(seen.iter().any(|message| message == expected), "the app layer never saw `{expected}`: {seen:?}");
-        }
+        assert!(seen.iter().any(|message| message == "event|debug event"), "the app layer never saw the DEBUG event: {seen:?}");
+
+        // A span below the minimum level never exists, so `Span::current()` is always a span the export can see.
+        assert!(!seen.iter().any(|message| message == "new|debug span"), "the DEBUG span exists: {seen:?}");
 
         assert!(client.items("RemoteDependency").is_empty(), "{}", client.raw());
         assert!(messages_saying(&client, "below the minimum level").is_empty(), "{}", client.raw());
@@ -2935,6 +2970,87 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn without_logs_an_info_event_reaches_the_app_layer_and_the_export() {
         assert_info_reaches_the_app_layer_and_the_export(false).await;
+    }
+
+    /// Hands work off to a task of its own from inside a DEBUG span, as a handler under `#[instrument(level = "debug")]` or
+    /// tower-http's `TraceLayer` does, and logs and opens a span in that work.
+    async fn handing_off_handler() -> &'static str {
+        async {
+            let work = async {
+                tracing::info!("handed-off work");
+                tracing::info_span!("handed-off span").in_scope(|| {});
+            };
+
+            // The test's subscriber is this thread's default, not the global one, so the task carries it along.
+            tokio::spawn(work.instrument(Span::current()).with_current_subscriber()).await.unwrap();
+        }
+        .instrument(tracing::debug_span!("debug step"))
+        .await;
+
+        "page"
+    }
+
+    /// Asserts that work handed off from inside a DEBUG span keeps its request's operation id while a layer of the app's own
+    /// wants DEBUG.
+    async fn assert_handed_off_work_keeps_its_request(should_export_logs: bool) {
+        let client = CapturingClient::default();
+        let app_subscriber = tracing_subscriber::registry().with(TestSubscriberLayer::new(std::sync::mpsc::channel().0));
+        let insights = exporting(&client).with_logs(should_export_logs).with_minimum_level(LevelFilter::INFO).with_subscriber(app_subscriber);
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/page", get(handing_off_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        let operation_id = &requests[0]["tags"]["ai.operation.id"];
+
+        let messages = messages_saying(&client, "handed-off work");
+        assert_eq!(messages.len(), 1, "{}", client.raw());
+        assert_eq!(&messages[0]["tags"]["ai.operation.id"], operation_id, "{}", client.raw());
+
+        let spans: Vec<_> = client
+            .items("RemoteDependency")
+            .into_iter()
+            .filter(|item| item["data"]["baseData"]["name"] == "handed-off span")
+            .collect();
+        assert_eq!(spans.len(), 1, "{}", client.raw());
+        assert_eq!(&spans[0]["tags"]["ai.operation.id"], operation_id, "{}", client.raw());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_logs_work_handed_off_from_a_debug_span_keeps_its_request() {
+        assert_handed_off_work_keeps_its_request(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_logs_work_handed_off_from_a_debug_span_keeps_its_request() {
+        assert_handed_off_work_keeps_its_request(false).await;
+    }
+
+    /// Sets an attribute on the current span from inside a DEBUG span.
+    async fn attributing_handler() -> &'static str {
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+        tracing::debug_span!("debug step").in_scope(|| Span::current().set_attribute("session.kind", "returning"));
+
+        "page"
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attribute_set_on_the_current_span_inside_a_debug_span_reaches_the_request() {
+        let client = CapturingClient::default();
+        let app_subscriber = tracing_subscriber::registry().with(TestSubscriberLayer::new(std::sync::mpsc::channel().0));
+        let (_guard, telemetry) = install(exporting(&client).with_minimum_level(LevelFilter::INFO).with_subscriber(app_subscriber));
+        let mut app: Router<()> = Router::new().route("/page", get(attributing_handler)).layer(telemetry.layer());
+
+        assert_eq!(get_status(&mut app, "/page").await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["data"]["baseData"]["properties"]["session.kind"], "returning", "{}", client.raw());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
