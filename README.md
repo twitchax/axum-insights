@@ -324,16 +324,18 @@ Two options, both off by default, join a request to what the Application Insight
 
 * `with_trace_context(true)` reads the W3C `traceparent` header, and `tracestate` when present, that the SDK adds to its `fetch` calls.  The request then shares the
   browser's operation id, and its parent is the browser's `fetch` dependency.  A missing or malformed header starts a trace of its own, as before.  Any client can send the
-  header, so it only ever sets the parent link.  The `Request-Id` header is not read.
+  header, so it only ever sets the parent link: its sampled flag is ignored, so a client cannot keep its own requests out of the export.  The `Request-Id` header is not read.
+  If you bring your own sampler with `with_trace_config`, a request that carries a valid header is a sampled remote child under `ParentBased`, and a `TraceIdRatioBased` root decides by
+  a hash of the trace id the caller chose.
 * `with_browser_session(true)` reads the SDK's `ai_user` and `ai_session` cookies, and no other cookie.  Each holds `<id>|<more fields>`; the part before the first `|` is recorded as
   the request's `ai.user.id` or `ai.session.id` tag, when it is 1 to 64 characters from `A-Z a-z 0-9 + / = _ -`, and the cookie is ignored otherwise.  The ids are random and
   anonymous, so they are never recorded as the authenticated user (`user.id`).
 
 ## Upgrading to 0.7.2
 
-0.7.2 adds the two options above, and nothing changes until you turn one on.  It also fixes a panic in the request path: a panic mapper whose status is not an HTTP status
-(under 100 or over 999) or whose error will not serialize, an error type that will not serialize, and a field mapper's fields that will not serialize used to panic the
-middleware itself.  They now answer 500 with the default body, an empty body, and an empty field, so the request goes on.
+0.7.2 adds the two options above, and nothing changes until you turn one on.  It also fixes two panics in the request path.  A panic mapper whose status is not an HTTP status (under 100 or over 999), or whose error will not serialize, used to panic
+the middleware itself; the request now answers 500 with the default body.  An error type that will not serialize, on a failed response, used to panic too; the response now
+goes through with its own body, and only the span's `otel.status_description` is empty.
 
 ## Upgrading to 0.7.1
 

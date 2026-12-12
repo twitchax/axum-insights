@@ -172,7 +172,7 @@ use http_body_util::BodyExt;
 use hyper::Request;
 use opentelemetry::{
     propagation::TextMapPropagator,
-    trace::{SpanId, TraceContextExt, TraceId, TracerProvider},
+    trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TracerProvider},
     InstrumentationScope, Key, KeyValue,
 };
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
@@ -1374,8 +1374,13 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
     /// When on, and the request carries a valid `traceparent`, the request span's parent is that remote span.  In Application
     /// Insights the request then shares the caller's operation id, and its parent is the caller's dependency, such as the
     /// browser SDK's `fetch`.  A missing or malformed header changes nothing: the request starts a trace of its own.  The header
-    /// is only ever the parent link, and nothing else is read from it.  The caller's sampled flag is honored by the default
-    /// sampler, so a caller that does not sample a trace is not exported either.  The legacy `Request-Id` header is not read.
+    /// is only ever the parent link, and nothing else is read from it: the caller's sampled flag is ignored, so a request is
+    /// exported whatever the header says, and a client cannot keep its own requests out of the export.  The legacy `Request-Id`
+    /// header is not read.
+    ///
+    /// An app that brings its own sampler through [`AppInsights::with_trace_config`] should know what it sees.  Under
+    /// `ParentBased`, a request that carries a valid header is a sampled remote child, whatever flag the header had.  A
+    /// `TraceIdRatioBased` sampler at the root decides by a hash of the trace id, which the caller chose.
     ///
     /// Any client can send the header, so turn this on only where a trace id or parent span id chosen by a caller is acceptable.
     ///
@@ -2381,11 +2386,32 @@ where
 }
 
 /// The remote span context of the request's `traceparent` header, and its `tracestate`, or `None` when there is no valid one.
+///
+/// Only the link is taken from it: the sampled flag is forced on, so the caller cannot decide whether its request is exported.
 fn remote_parent(headers: &HeaderMap) -> Option<opentelemetry::Context> {
+    // The propagator's own parser takes ids of any length, and a leading `+`, so check the shape first.
+    if !is_traceparent(headers.get("traceparent")?.to_str().ok()?) {
+        return None;
+    }
+
     // Extract onto an empty context, so that a request with no valid header never inherits whatever span is current.
     let context = TraceContextPropagator::new().extract_with_context(&opentelemetry::Context::new(), &HeaderExtractor(headers));
+    let remote = context.span().span_context().clone();
 
-    context.span().span_context().is_valid().then_some(context)
+    remote
+        .is_valid()
+        .then(|| opentelemetry::Context::new().with_remote_span_context(SpanContext::new(remote.trace_id(), remote.span_id(), TraceFlags::SAMPLED, true, remote.trace_state().clone())))
+}
+
+/// Whether the value is `version-trace id-span id-flags`, as 2, 32, 16 and 2 lowercase hex digits, with neither id all zero.
+fn is_traceparent(value: &str) -> bool {
+    let fields: Vec<&str> = value.split('-').collect();
+    let is_hex = |field: &str, len: usize| field.len() == len && field.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+
+    // A later version may add fields, which the propagator also tolerates, but version 00 may not.
+    matches!(fields.as_slice(), [version, trace_id, span_id, flags, ..]
+        if is_hex(version, 2) && is_hex(trace_id, 32) && is_hex(span_id, 16) && is_hex(flags, 2)
+            && trace_id.bytes().any(|byte| byte != b'0') && span_id.bytes().any(|byte| byte != b'0'))
 }
 
 /// The ids of the Application Insights JavaScript SDK's `ai_user` and `ai_session` cookies.
@@ -2403,19 +2429,21 @@ impl BrowserSession {
     fn from_headers(headers: &HeaderMap) -> Self {
         let mut session = Self::default();
 
-        for cookie in headers.get_all(http::header::COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(';')) {
-            let Some((name, value)) = cookie.split_once('=') else {
+        // Split on the bytes, so that a cookie of another app that is not ASCII does not hide the ids beside it.
+        for cookie in headers.get_all(http::header::COOKIE).iter().flat_map(|value| value.as_bytes().split(|byte| *byte == b';')) {
+            let Some(equals) = cookie.iter().position(|byte| *byte == b'=') else {
                 continue;
             };
+            let (name, value) = (cookie[..equals].trim_ascii(), cookie[equals + 1..].trim_ascii());
 
-            let slot = match name.trim() {
-                "ai_user" => &mut session.user_id,
-                "ai_session" => &mut session.session_id,
+            let slot = match name {
+                b"ai_user" => &mut session.user_id,
+                b"ai_session" => &mut session.session_id,
                 _ => continue,
             };
 
             if slot.is_none() {
-                *slot = Self::id(value.trim());
+                *slot = Self::id(value);
             }
         }
 
@@ -2423,11 +2451,12 @@ impl BrowserSession {
     }
 
     /// The id in a cookie value, which is the part before the first `|`, if it is a plausible one.
-    fn id(value: &str) -> Option<String> {
-        let id = value.split('|').next()?;
-        let is_valid = (1..=Self::MAX_ID_LEN).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-'));
+    fn id(value: &[u8]) -> Option<String> {
+        let id = value.split(|byte| *byte == b'|').next()?;
+        let is_valid = (1..=Self::MAX_ID_LEN).contains(&id.len()) && id.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-'));
 
-        is_valid.then(|| id.to_owned())
+        // Every byte is ASCII, so this is valid UTF-8.
+        is_valid.then(|| String::from_utf8_lossy(id).into_owned())
     }
 }
 
@@ -4395,8 +4424,18 @@ mod tests {
         let request = page_with_headers(exporting(&client).with_trace_context(true), &[("traceparent", &header), ("tracestate", "vendor=value")]).await;
 
         assert_eq!(request["tags"]["ai.operation.id"], TRACE_ID, "{request}");
-        assert!(request["tags"]["ai.operation.parentId"].as_str().unwrap().contains(PARENT_ID), "{request}");
+        assert_eq!(request["tags"]["ai.operation.parentId"], PARENT_ID, "{request}");
         assert_ne!(request["data"]["baseData"]["id"], PARENT_ID);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_traceparent_that_is_not_sampled_is_still_exported_as_a_child_of_the_caller() {
+        let client = CapturingClient::default();
+        let header = format!("00-{TRACE_ID}-{PARENT_ID}-00");
+        let request = page_with_headers(exporting(&client).with_trace_context(true), &[("traceparent", &header)]).await;
+
+        assert_eq!(request["tags"]["ai.operation.id"], TRACE_ID, "{request}");
+        assert_eq!(request["tags"]["ai.operation.parentId"], PARENT_ID, "{request}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4404,6 +4443,7 @@ mod tests {
         let all_zero = traceparent("00000000000000000000000000000000", PARENT_ID);
         let bad_version = format!("ff-{TRACE_ID}-{PARENT_ID}-01");
         let uppercase = traceparent(&TRACE_ID.to_uppercase(), PARENT_ID);
+        let plus_prefixed = traceparent(&format!("+{}", &TRACE_ID[1..]), PARENT_ID);
 
         for header in [
             None,
@@ -4413,6 +4453,8 @@ mod tests {
             Some(bad_version.as_str()),
             Some(uppercase.as_str()),
             Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"),
+            Some("00-1-1-01"),
+            Some(plus_prefixed.as_str()),
         ] {
             let client = CapturingClient::default();
             let headers: Vec<(&str, &str)> = header.map(|header| ("traceparent", header)).into_iter().collect();
@@ -4494,6 +4536,26 @@ mod tests {
         assert!(request["tags"].get("ai.user.id").is_none(), "{request}");
         assert!(request["tags"].get("ai.session.id").is_none(), "{request}");
         assert!(!client.raw().contains("abc"));
+    }
+
+    #[test]
+    fn a_cookie_that_is_not_ascii_does_not_hide_the_ids_beside_it() {
+        let mut headers = HeaderMap::new();
+        headers.append(http::header::COOKIE, HeaderValue::from_bytes(b"name=caf\xc3\xa9; ai_user=abc|x; ai_session=def|y").unwrap());
+
+        assert_eq!(
+            BrowserSession::from_headers(&headers),
+            BrowserSession {
+                user_id: Some("abc".to_owned()),
+                session_id: Some("def".to_owned())
+            }
+        );
+
+        // The id itself must still be ASCII.
+        let mut headers = HeaderMap::new();
+        headers.append(http::header::COOKIE, HeaderValue::from_bytes(b"ai_user=ab\xc3\xa9|x").unwrap());
+
+        assert_eq!(BrowserSession::from_headers(&headers), BrowserSession::default());
     }
 
     #[test]
