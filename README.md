@@ -103,6 +103,10 @@ let telemetry = AppInsights::default()
     .with_url_mapper(url_mapper::route_template_or_unmatched)
     // Sets the header the client address is read from, or None for no client address.  Default is `x-forwarded-for`.
     .with_client_address_header(HeaderName::from_static("cf-connecting-ip"))
+     // Joins each request to the trace of the caller that sent a W3C `traceparent` header, such as the browser SDK.  Default is false.
+     .with_trace_context(true)
+     // Records the browser SDK's anonymous `ai_user` and `ai_session` cookie ids on each request.  Default is false.
+     .with_browser_session(true)
     // Sets the common error type for the application, and will automatically extract information from handlers that return that error.
     .with_error_type::<WebError>()
     .build_and_set_global_default()
@@ -313,6 +317,23 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 
 With reqwest's `rustls-no-provider` feature instead, install a rustls crypto provider, such as `rustls::crypto::ring::default_provider().install_default()`, before
 `AppInsights::default()` builds the client.  ring needs a C compiler too, but no CMake.  Without a TLS backend, nothing is sent, since Application Insights only accepts HTTPS.
+
+## Joining the browser's telemetry
+
+Two options, both off by default, join a request to what the Application Insights JavaScript SDK recorded in the browser.
+
+* `with_trace_context(true)` reads the W3C `traceparent` header, and `tracestate` when present, that the SDK adds to its `fetch` calls.  The request then shares the
+  browser's operation id, and its parent is the browser's `fetch` dependency.  A missing or malformed header starts a trace of its own, as before.  Any client can send the
+  header, so it only ever sets the parent link.  The `Request-Id` header is not read.
+* `with_browser_session(true)` reads the SDK's `ai_user` and `ai_session` cookies, and no other cookie.  Each holds `<id>|<more fields>`; the part before the first `|` is recorded as
+  the request's `ai.user.id` or `ai.session.id` tag, when it is 1 to 64 characters from `A-Z a-z 0-9 + / = _ -`, and the cookie is ignored otherwise.  The ids are random and
+  anonymous, so they are never recorded as the authenticated user (`user.id`).
+
+## Upgrading to 0.7.2
+
+0.7.2 adds the two options above, and nothing changes until you turn one on.  It also fixes a panic in the request path: a panic mapper whose status is not an HTTP status
+(under 100 or over 999) or whose error will not serialize, an error type that will not serialize, and a field mapper's fields that will not serialize used to panic the
+middleware itself.  They now answer 500 with the default body, an empty body, and an empty field, so the request goes on.
 
 ## Upgrading to 0.7.1
 

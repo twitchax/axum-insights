@@ -90,6 +90,10 @@
 //!     .with_url_mapper(url_mapper::route_template_or_unmatched)
 //!     // Sets the header the client address is read from, or None for no client address.  Default is `x-forwarded-for`.
 //!     .with_client_address_header(HeaderName::from_static("cf-connecting-ip"))
+//!     // Joins each request to the trace of the caller that sent a W3C `traceparent` header, such as the browser SDK.  Default is false.
+//!     .with_trace_context(true)
+//!     // Records the browser SDK's anonymous `ai_user` and `ai_session` cookie ids on each request.  Default is false.
+//!     .with_browser_session(true)
 //!     // Sets the common error type for the application, and will automatically extract information from handlers that return that error.
 //!     .with_error_type::<WebError>()
 //!     .build_and_set_global_default()
@@ -163,19 +167,22 @@ use std::{
 
 use axum::{body::Body, extract::MatchedPath, response::Response, RequestPartsExt};
 use futures::{future::BoxFuture, FutureExt};
-use http::{HeaderName, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use http_body_util::BodyExt;
 use hyper::Request;
 use opentelemetry::{
-    trace::{SpanId, TraceId, TracerProvider},
+    propagation::TextMapPropagator,
+    trace::{SpanId, TraceContextExt, TraceId, TracerProvider},
     InstrumentationScope, Key, KeyValue,
 };
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_application_insights::{Exporter, HttpClient, LiveMetricsSpanProcessor};
+use opentelemetry_http::HeaderExtractor;
 use opentelemetry_sdk::{
     error::OTelSdkResult,
     logs::{log_processor_with_async_runtime::BatchLogProcessor, SdkLoggerProvider},
     metrics::{periodic_reader_with_async_runtime::PeriodicReader, SdkMeterProvider},
+    propagation::TraceContextPropagator,
     runtime::{RuntimeChannel, Tokio},
     trace::{span_processor_with_async_runtime::BatchSpanProcessor, Config, IdGenerator, SdkTracer, SdkTracerProvider, SpanData, SpanProcessor},
     Resource,
@@ -183,6 +190,7 @@ use opentelemetry_sdk::{
 use serde::{de::DeserializeOwned, Serialize};
 use tower::{Layer, Service};
 use tracing::{Dispatch, Instrument, Level, Metadata, Span, Subscriber};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{
     filter::{filter_fn, FilterFn, LevelFilter},
     prelude::__tracing_subscriber_SubscriberExt,
@@ -414,6 +422,13 @@ fn full_message(payload: &(dyn Any + Send)) -> &str {
 }
 
 type OptionalPanicMapper<E> = Option<Arc<dyn Fn(String) -> (u16, E) + Send + Sync + 'static>>;
+/// Which of the request's browser-sent correlation signals the middleware reads.  Both are off by default.
+#[derive(Clone, Copy, Debug, Default)]
+struct Correlation {
+    trace_context: bool,
+    browser_session: bool,
+}
+
 type OptionalFieldMapper = Option<Arc<dyn Fn(&http::request::Parts) -> HashMap<String, String> + Send + Sync + 'static>>;
 type OptionalSuccessFilter = Option<Arc<dyn Fn(StatusCode) -> bool + Send + Sync + 'static>>;
 type OptionalUrlMapper = Option<Arc<dyn Fn(&http::request::Parts) -> String + Send + Sync + 'static>>;
@@ -437,6 +452,7 @@ pub struct AppInsightsComplete<P, E> {
     success_filter: OptionalSuccessFilter,
     url_mapper: OptionalUrlMapper,
     client_address_header: Option<HeaderName>,
+    correlation: Correlation,
     tracer_provider: Option<SdkTracerProvider>,
     logger_provider: Option<SdkLoggerProvider>,
     meter_provider: Option<SdkMeterProvider>,
@@ -457,6 +473,7 @@ pub struct AppInsights<S = Base, C = reqwest::Client, R = Tokio, U = Registry, P
     enable_metrics: bool,
     shutdown_timeout: Duration,
     client_address_header: Option<HeaderName>,
+    correlation: Correlation,
     url_mapper: OptionalUrlMapper,
     sample_rate: f64,
     batch_runtime: R,
@@ -484,6 +501,7 @@ impl Default for AppInsights<Base> {
             enable_metrics: false,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             client_address_header: Some(HeaderName::from_static("x-forwarded-for")),
+            correlation: Correlation::default(),
             url_mapper: None,
             sample_rate: 1.0,
             batch_runtime: Tokio,
@@ -514,6 +532,7 @@ pub struct AppInsights<S = Base, C = NoopClient, R = Tokio, U = Registry, P = ()
     enable_metrics: bool,
     shutdown_timeout: Duration,
     client_address_header: Option<HeaderName>,
+    correlation: Correlation,
     url_mapper: OptionalUrlMapper,
     sample_rate: f64,
     batch_runtime: R,
@@ -541,6 +560,7 @@ impl Default for AppInsights<Base> {
             enable_metrics: false,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             client_address_header: Some(HeaderName::from_static("x-forwarded-for")),
+            correlation: Correlation::default(),
             url_mapper: None,
             sample_rate: 1.0,
             batch_runtime: Tokio,
@@ -578,6 +598,7 @@ impl<C, R, U, P, E> AppInsights<Base, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -629,6 +650,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -665,6 +687,7 @@ impl<C, R, U, P, E> AppInsights<WithConnectionString, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -706,6 +729,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -743,6 +767,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -857,6 +882,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate,
             batch_runtime: self.batch_runtime,
@@ -903,6 +929,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -947,6 +974,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -987,6 +1015,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: runtime,
@@ -1031,6 +1060,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1072,6 +1102,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1111,6 +1142,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1155,6 +1187,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1203,6 +1236,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1251,6 +1285,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1333,6 +1368,63 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
         }
     }
 
+    /// Joins each request to the trace of the caller that sent it, by reading the W3C `traceparent` header, and `tracestate` when
+    /// present.  The default is `false`: each request starts a trace of its own.
+    ///
+    /// When on, and the request carries a valid `traceparent`, the request span's parent is that remote span.  In Application
+    /// Insights the request then shares the caller's operation id, and its parent is the caller's dependency, such as the
+    /// browser SDK's `fetch`.  A missing or malformed header changes nothing: the request starts a trace of its own.  The header
+    /// is only ever the parent link, and nothing else is read from it.  The caller's sampled flag is honored by the default
+    /// sampler, so a caller that does not sample a trace is not exported either.  The legacy `Request-Id` header is not read.
+    ///
+    /// Any client can send the header, so turn this on only where a trace id or parent span id chosen by a caller is acceptable.
+    ///
+    /// ```
+    /// use axum_insights::{AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_trace_context(true);
+    /// ```
+    pub fn with_trace_context(self, should_use_trace_context: bool) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights {
+            correlation: Correlation {
+                trace_context: should_use_trace_context,
+                ..self.correlation
+            },
+            ..self
+        }
+    }
+
+    /// Records the anonymous user and session ids of the Application Insights JavaScript SDK on each request.  The default is
+    /// `false`: no cookie is read.
+    ///
+    /// When on, the request's `Cookie` headers are read for the SDK's `ai_user` and `ai_session` cookies.  Each value reads
+    /// `<id>|<more fields>`, and only the part before the first `|` is used, and only when it is 1 to 64 characters from
+    /// `A-Z`, `a-z`, `0-9`, `+`, `/`, `=`, `_` and `-`.  A cookie that is absent or holds anything else is ignored.  The ids are
+    /// recorded on the request span as `ai.user.id` and `ai.session.id`, which the exporter turns into the request's
+    /// `ai.user.id` and `ai.session.id` tags, so that the request joins the browser's user and session.  No other cookie is
+    /// read, and nothing is recorded in `user.id`, the authenticated user, since these ids are random and anonymous.
+    ///
+    /// ```
+    /// use axum_insights::{AppInsights, Ready};
+    ///
+    /// let i: AppInsights<Ready> = AppInsights::default()
+    ///     .with_connection_string(None)
+    ///     .with_service_config("namespace", "name", "servername")
+    ///     .with_browser_session(true);
+    /// ```
+    pub fn with_browser_session(self, should_record_browser_session: bool) -> AppInsights<Ready, C, R, U, P, E> {
+        AppInsights {
+            correlation: Correlation {
+                browser_session: should_record_browser_session,
+                ..self.correlation
+            },
+            ..self
+        }
+    }
+
     /// Sets the error type to use for telemetry.  The default is ().
     ///
     /// ```
@@ -1367,6 +1459,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
             enable_metrics: self.enable_metrics,
             shutdown_timeout: self.shutdown_timeout,
             client_address_header: self.client_address_header,
+            correlation: self.correlation,
             url_mapper: self.url_mapper,
             sample_rate: self.sample_rate,
             batch_runtime: self.batch_runtime,
@@ -1450,6 +1543,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                     success_filter: None,
                     url_mapper: None,
                     client_address_header: None,
+                    correlation: Correlation::default(),
                     tracer_provider: None,
                     logger_provider: None,
                     meter_provider: None,
@@ -1493,6 +1587,7 @@ impl<C, R, U, P, E> AppInsights<Ready, C, R, U, P, E> {
                 success_filter: self.success_filter,
                 url_mapper: self.url_mapper,
                 client_address_header: self.client_address_header,
+                correlation: self.correlation,
                 tracer_provider,
                 logger_provider,
                 meter_provider,
@@ -1921,6 +2016,7 @@ impl<P, E> AppInsightsComplete<P, E> {
             success_filter: self.success_filter.clone(),
             url_mapper: self.url_mapper.clone(),
             client_address_header: self.client_address_header.clone(),
+            correlation: self.correlation,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -2070,6 +2166,7 @@ pub struct AppInsightsLayer<P, E> {
     success_filter: OptionalSuccessFilter,
     url_mapper: OptionalUrlMapper,
     client_address_header: Option<HeaderName>,
+    correlation: Correlation,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -2086,6 +2183,7 @@ impl<S, P, E> Layer<S> for AppInsightsLayer<P, E> {
             success_filter: self.success_filter.clone(),
             url_mapper: self.url_mapper.clone(),
             client_address_header: self.client_address_header.clone(),
+            correlation: self.correlation,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -2106,6 +2204,7 @@ pub struct AppInsightsMiddleware<S, P, E> {
     success_filter: OptionalSuccessFilter,
     url_mapper: OptionalUrlMapper,
     client_address_header: Option<HeaderName>,
+    correlation: Correlation,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -2148,9 +2247,15 @@ where
             .map(|m| m.as_str().to_owned())
             .unwrap_or_else(|_| "unknown".to_owned());
         let extra_fields = self.field_mapper.as_ref().map(|f| f(&parts)).unwrap_or_default();
+        let browser_session = if self.correlation.browser_session {
+            BrowserSession::from_headers(&parts.headers)
+        } else {
+            BrowserSession::default()
+        };
 
         // Put the request back together.
         let request = Request::from_parts(parts, body);
+        let remote_parent = self.correlation.trace_context.then(|| remote_parent(request.headers())).flatten();
 
         // Create the span for the request, and leave empty fields for the response records.
         let span = tracing::info_span!(
@@ -2163,8 +2268,15 @@ where
             http.response.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
-            extra_fields = serde_json::to_string_pretty(&extra_fields).unwrap()
+            ai.user.id = browser_session.user_id.as_deref(),
+            ai.session.id = browser_session.session_id.as_deref(),
+            extra_fields = serde_json::to_string_pretty(&extra_fields).unwrap_or_default()
         );
+
+        // A failure to link the parent only costs the link, and the request goes on with a trace of its own.
+        if let Some(remote_parent) = remote_parent {
+            let _ = span.set_parent(remote_parent);
+        }
 
         // Clone the panic mapper so that it can be used in the future.
         let panic_mapper = self.panic_mapper.clone();
@@ -2184,18 +2296,24 @@ where
                     Ok(response) => response,
                     Err(e) => {
                         // Use the given mapper, or the default error, which never quotes the panic.  For now, a feature of this library is to "panic handle".
-                        let (status, error_string) = if let Some(panic_mapper) = panic_mapper.as_ref() {
-                            // The mapper gets what the exported exception gets of the panic's message.
-                            let payload_string = panic_message.describe(&*e);
-                            let (status, error) = panic_mapper(payload_string);
+                        // A mapper's status that is no HTTP status, or an error that will not serialize, falls back to the default answer.
+                        let (status, error_string) = panic_mapper
+                            .as_ref()
+                            .and_then(|panic_mapper| {
+                                // The mapper gets what the exported exception gets of the panic's message.
+                                let payload_string = panic_message.describe(&*e);
+                                let (status, error) = panic_mapper(payload_string);
 
-                            (status, serde_json::to_string(&error).unwrap())
-                        } else {
-                            (StatusCode::INTERNAL_SERVER_ERROR.as_u16(), DEFAULT_PANIC_BODY.to_owned())
-                        };
+                                Some((StatusCode::from_u16(status).ok()?, serde_json::to_string(&error).ok()?))
+                            })
+                            .unwrap_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, DEFAULT_PANIC_BODY.to_owned()));
 
                         // Build a response for the error in the panic case.
-                        Ok(Response::builder().status(status).header("content-type", "application/json").body(Body::from(error_string)).unwrap())
+                        let mut response = Response::new(Body::from(error_string));
+                        *response.status_mut() = status;
+                        response.headers_mut().insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+                        Ok(response)
                     }
                 }?;
 
@@ -2224,7 +2342,7 @@ where
                     let error: E = serde_json::from_slice(&body_bytes).unwrap_or_default();
 
                     // Get the stringified error.
-                    let error_string = serde_json::to_string_pretty(&error).unwrap();
+                    let error_string = serde_json::to_string_pretty(&error).unwrap_or_default();
 
                     tracing::event!(
                         name: "exception",
@@ -2259,6 +2377,57 @@ where
             }
             .instrument(span),
         )
+    }
+}
+
+/// The remote span context of the request's `traceparent` header, and its `tracestate`, or `None` when there is no valid one.
+fn remote_parent(headers: &HeaderMap) -> Option<opentelemetry::Context> {
+    // Extract onto an empty context, so that a request with no valid header never inherits whatever span is current.
+    let context = TraceContextPropagator::new().extract_with_context(&opentelemetry::Context::new(), &HeaderExtractor(headers));
+
+    context.span().span_context().is_valid().then_some(context)
+}
+
+/// The ids of the Application Insights JavaScript SDK's `ai_user` and `ai_session` cookies.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BrowserSession {
+    user_id: Option<String>,
+    session_id: Option<String>,
+}
+
+impl BrowserSession {
+    /// The longest id taken from a cookie.
+    const MAX_ID_LEN: usize = 64;
+
+    /// Reads the ids from every `Cookie` header, where the first valid cookie of each name wins.
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let mut session = Self::default();
+
+        for cookie in headers.get_all(http::header::COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(';')) {
+            let Some((name, value)) = cookie.split_once('=') else {
+                continue;
+            };
+
+            let slot = match name.trim() {
+                "ai_user" => &mut session.user_id,
+                "ai_session" => &mut session.session_id,
+                _ => continue,
+            };
+
+            if slot.is_none() {
+                *slot = Self::id(value.trim());
+            }
+        }
+
+        session
+    }
+
+    /// The id in a cookie value, which is the part before the first `|`, if it is a plausible one.
+    fn id(value: &str) -> Option<String> {
+        let id = value.split('|').next()?;
+        let is_valid = (1..=Self::MAX_ID_LEN).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-'));
+
+        is_valid.then(|| id.to_owned())
     }
 }
 
@@ -4180,5 +4349,224 @@ mod tests {
         let insights: AppInsights<Ready> = AppInsights::default().with_connection_string(None).with_service_config("namespace", "name", "servername");
 
         assert_eq!(insights.shutdown_timeout, Duration::from_secs(3));
+    }
+
+    // Trace context, browser cookies, and a request path that never panics.
+
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const PARENT_ID: &str = "00f067aa0ba902b7";
+
+    /// Sends one `GET /page` with the given headers through an app built from the insights, and returns the one `Request` envelope.
+    async fn page_with_headers(insights: AppInsights<Ready, CapturingClient>, headers: &[(&str, &str)]) -> serde_json::Value {
+        let client = insights.client.clone();
+        let (_guard, telemetry) = install(insights);
+        let mut app: Router<()> = Router::new().route("/page", get(|| async { "page" })).layer(telemetry.layer());
+
+        let mut request = Request::builder().uri("/page");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+
+        assert_eq!(send(&mut app, request.body(Body::empty()).unwrap()).await, StatusCode::OK);
+        telemetry.shutdown().await.unwrap();
+
+        let mut requests = client.items("Request");
+        assert_eq!(requests.len(), 1);
+
+        requests.remove(0)
+    }
+
+    fn traceparent(trace_id: &str, parent_id: &str) -> String {
+        format!("00-{trace_id}-{parent_id}-01")
+    }
+
+    /// Asserts that the request is the root of a trace of its own.
+    fn assert_fresh_trace(request: &serde_json::Value) {
+        let tags = &request["tags"];
+
+        assert_ne!(tags["ai.operation.id"], TRACE_ID, "{request}");
+        assert!(tags.get("ai.operation.parentId").is_none(), "{request}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_valid_traceparent_makes_the_remote_span_the_requests_parent() {
+        let client = CapturingClient::default();
+        let header = traceparent(TRACE_ID, PARENT_ID);
+        let request = page_with_headers(exporting(&client).with_trace_context(true), &[("traceparent", &header), ("tracestate", "vendor=value")]).await;
+
+        assert_eq!(request["tags"]["ai.operation.id"], TRACE_ID, "{request}");
+        assert!(request["tags"]["ai.operation.parentId"].as_str().unwrap().contains(PARENT_ID), "{request}");
+        assert_ne!(request["data"]["baseData"]["id"], PARENT_ID);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_malformed_or_absent_traceparent_starts_a_fresh_trace() {
+        let all_zero = traceparent("00000000000000000000000000000000", PARENT_ID);
+        let bad_version = format!("ff-{TRACE_ID}-{PARENT_ID}-01");
+        let uppercase = traceparent(&TRACE_ID.to_uppercase(), PARENT_ID);
+
+        for header in [
+            None,
+            Some("garbage"),
+            Some(""),
+            Some(all_zero.as_str()),
+            Some(bad_version.as_str()),
+            Some(uppercase.as_str()),
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"),
+        ] {
+            let client = CapturingClient::default();
+            let headers: Vec<(&str, &str)> = header.map(|header| ("traceparent", header)).into_iter().collect();
+            let request = page_with_headers(exporting(&client).with_trace_context(true), &headers).await;
+
+            assert_fresh_trace(&request);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_traceparent_is_ignored_unless_trace_context_is_on() {
+        let header = traceparent(TRACE_ID, PARENT_ID);
+
+        for insights in [exporting(&CapturingClient::default()), exporting(&CapturingClient::default()).with_trace_context(false)] {
+            let request = page_with_headers(insights, &[("traceparent", &header)]).await;
+
+            assert_fresh_trace(&request);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn valid_browser_cookies_become_the_requests_user_and_session_tags() {
+        let client = CapturingClient::default();
+        let request = page_with_headers(
+            exporting(&client).with_browser_session(true),
+            &[
+                ("cookie", "theme=dark; ai_user=aB3+/=_-xyz|2026-12-11T10:00:00.000Z"),
+                ("cookie", "ai_session=Sess123|1765447200000|1765447300000; other=1"),
+            ],
+        )
+        .await;
+
+        assert_eq!(request["tags"]["ai.user.id"], "aB3+/=_-xyz", "{request}");
+        assert_eq!(request["tags"]["ai.session.id"], "Sess123", "{request}");
+
+        // The anonymous ids never pose as the signed-in user.
+        assert!(request["tags"].get("ai.user.authUserId").is_none(), "{request}");
+        assert!(request["data"]["baseData"]["properties"].get("user.id").is_none(), "{request}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_oversize_and_absent_browser_cookies_add_nothing() {
+        let oversize = format!("ai_user={}|x", "a".repeat(65));
+        let cases = [
+            "",
+            "theme=dark",
+            "ai_user=|2026",
+            "ai_user",
+            "ai_user=bad id|x",
+            "ai_user=bad<id>|x",
+            "ai_session=%41%42|x",
+            oversize.as_str(),
+        ];
+
+        for cookie in cases {
+            let client = CapturingClient::default();
+            let headers: Vec<(&str, &str)> = if cookie.is_empty() { Vec::new() } else { vec![("cookie", cookie)] };
+            let request = page_with_headers(exporting(&client).with_browser_session(true), &headers).await;
+
+            assert!(request["tags"].get("ai.user.id").is_none(), "{cookie}: {request}");
+            assert!(request["tags"].get("ai.session.id").is_none(), "{cookie}: {request}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sixty_four_character_id_is_the_longest_taken() {
+        let client = CapturingClient::default();
+        let id = "a".repeat(64);
+        let request = page_with_headers(exporting(&client).with_browser_session(true), &[("cookie", &format!("ai_user={id}"))]).await;
+
+        assert_eq!(request["tags"]["ai.user.id"], id.as_str());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_cookies_are_not_read_unless_browser_session_is_on() {
+        let client = CapturingClient::default();
+        let request = page_with_headers(exporting(&client), &[("cookie", "ai_user=abc|x; ai_session=def|y")]).await;
+
+        assert!(request["tags"].get("ai.user.id").is_none(), "{request}");
+        assert!(request["tags"].get("ai.session.id").is_none(), "{request}");
+        assert!(!client.raw().contains("abc"));
+    }
+
+    #[test]
+    fn the_first_valid_cookie_of_each_name_wins() {
+        let mut headers = HeaderMap::new();
+        headers.append(http::header::COOKIE, HeaderValue::from_static("ai_user=bad id|x; ai_user=first|x; ai_user=second|x"));
+
+        assert_eq!(
+            BrowserSession::from_headers(&headers),
+            BrowserSession {
+                user_id: Some("first".to_owned()),
+                session_id: None
+            }
+        );
+    }
+
+    /// A body that cannot be serialized, as an app's own types sometimes cannot be.
+    #[derive(Clone, Debug, Default, Deserialize)]
+    struct Unserializable {}
+
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("will not serialize"))
+        }
+    }
+
+    impl AppInsightsError for Unserializable {
+        fn message(&self) -> Option<String> {
+            None
+        }
+
+        fn backtrace(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_mappers_status_that_is_no_http_status_answers_500() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_panic_mapper(|panic| (1000, WebError { status: 1000, message: panic })));
+        let mut app: Router<()> = Router::new().route("/boom", get(secret_panicking_handler)).layer(telemetry.layer());
+
+        let (status, content_type, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(content_type.as_ref().map(HeaderValue::as_bytes), Some(&b"application/json"[..]));
+        assert_eq!(body, DEFAULT_PANIC_BODY);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_mappers_error_that_will_not_serialize_answers_the_default_body() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_catch_panic(true).with_panic_mapper(|_panic| (503, Unserializable {})));
+        let mut app: Router<()> = Router::new().route("/boom", get(secret_panicking_handler)).layer(telemetry.layer());
+
+        let (status, _content_type, body) = get_boom(&mut app).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, DEFAULT_PANIC_BODY);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_type_that_will_not_serialize_never_panics_the_request() {
+        let client = CapturingClient::default();
+        let (_guard, telemetry) = install(exporting(&client).with_error_type::<Unserializable>());
+        let mut app: Router<()> = Router::new().route("/fail", get(|| async { (StatusCode::BAD_REQUEST, "no") })).layer(telemetry.layer());
+
+        let response = respond(&mut app, Request::builder().uri("/fail").body(Body::empty()).unwrap()).await;
+        telemetry.shutdown().await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(client.items("Request").len(), 1);
     }
 }
